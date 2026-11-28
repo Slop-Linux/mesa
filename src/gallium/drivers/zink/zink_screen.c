@@ -729,6 +729,7 @@ zink_init_screen_caps(struct zink_screen *screen)
    u_init_pipe_screen_caps(&screen->base, screen->is_cpu ? 0 : 1);
 
    caps->null_textures = screen->info.rb_image_feats.robustImageAccess;
+   caps->context_priority_mask = screen->global_priority >= 0 ? BITFIELD_BIT(screen->global_priority) : 0;
    /* support OVR_multiview and OVR_multiview2 */
    caps->multiview = screen->info.feats11.multiview * 2;
    caps->texrect = false;
@@ -2876,10 +2877,47 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    return zdev;
 }
 
+/* A Vulkan queue family has one global priority, fixed at vkCreateDevice, but EGL_IMG_context_priority and
+ * GLX_EXT_context_priority ask per context, after eglInitialize / screen creation made the device. The level is
+ * therefore per screen: driconf zink_global_priority (per application, e.g. a compositor), used when the graphics
+ * family lists it in VkQueueFamilyGlobalPriorityPropertiesKHR, else the default medium. Contexts report it through
+ * context_priority_mask. VkQueueGlobalPriorityKHR levels are 128 << the PIPE_CONTEXT_PRIORITY_* bit index.
+ */
+static void
+init_global_priority(struct zink_screen *screen)
+{
+   screen->global_priority = -1;
+   if (!screen->info.have_KHR_global_priority)
+      return;
+   screen->global_priority = 1;
+   uint32_t num_queues = 0;
+   VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_queues, NULL);
+   VkQueueFamilyProperties2 *props = calloc(num_queues, sizeof(*props));
+   VkQueueFamilyGlobalPriorityPropertiesKHR *prio = calloc(num_queues, sizeof(*prio));
+   for (uint32_t i = 0; i < num_queues; i++) {
+      props[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+      props[i].pNext = &prio[i];
+      prio[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+   }
+   VKSCR(GetPhysicalDeviceQueueFamilyProperties2)(screen->pdev, &num_queues, props);
+   VkQueueGlobalPriorityKHR want = 128 << screen->driconf.global_priority;
+   for (uint32_t i = 0; i < prio[screen->gfx_queue].priorityCount; i++) {
+      if (prio[screen->gfx_queue].priorities[i] == want)
+         screen->global_priority = screen->driconf.global_priority;
+   }
+   free(prio);
+   free(props);
+}
+
 static struct zink_device*
 zink_create_logical_device(struct zink_screen *screen)
 {
    VkDeviceQueueCreateInfo qci[2] = {0};
+   VkDeviceQueueGlobalPriorityCreateInfoKHR gpci = {
+      VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
+      NULL,
+      128 << MAX2(screen->global_priority, 1),
+   };
    uint32_t queues[3] = {
       screen->gfx_queue,
       screen->sparse_queue,
@@ -2890,6 +2928,8 @@ zink_create_logical_device(struct zink_screen *screen)
       qci[i].queueFamilyIndex = queues[i];
       qci[i].queueCount = 1;
       qci[i].pQueuePriorities = &dummy;
+      if (screen->global_priority >= 0)
+         qci[i].pNext = &gpci;
    }
 
    unsigned num_queues = 1;
@@ -3505,6 +3545,9 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       //screen->driconf.inline_uniforms = driQueryOptionb(config->options, "radeonsi_inline_uniforms");
       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
+      screen->driconf.global_priority = driQueryOptioni(config->options, "zink_global_priority");
+   } else {
+      screen->driconf.global_priority = 1;
    }
 
    simple_mtx_lock(&instance_lock);
@@ -3654,6 +3697,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    init_driver_workarounds(screen);
    disable_features(screen);
 
+   init_global_priority(screen);
    struct zink_device *zdev = zink_create_logical_device(screen);
    if (!zdev->dev)
       goto fail;

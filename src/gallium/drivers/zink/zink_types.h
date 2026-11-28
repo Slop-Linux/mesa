@@ -1482,6 +1482,8 @@ struct zink_screen {
 
    uint32_t gfx_queue;
    uint32_t sparse_queue;
+   /* PIPE_CONTEXT_PRIORITY_* bit index of the device queues' VK_KHR_global_priority level, -1 without the extension */
+   int global_priority;
    uint32_t max_queues;
    uint32_t timestamp_valid_bits;
    VkDevice dev;
@@ -1518,6 +1520,7 @@ struct zink_screen {
       bool inline_uniforms;
       bool emulate_point_smooth;
       bool zink_shader_object_enable;
+      int global_priority;
    } driconf;
 
    struct zink_format_props format_props[PIPE_FORMAT_COUNT];
