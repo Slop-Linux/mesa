@@ -888,8 +888,14 @@ zink_end_batch(struct zink_context *ctx)
       ctx->swapchain = NULL;
    }
 
-   if (screen->device_lost)
+   /* A device lost in a wait or another context's submission is not seen by this batch's
+    * submission: mark the batch lost so zink_flush reports the reset to this context
+    * (GL robustness, LOSE_CONTEXT_ON_RESET), instead of dropping its work silently.
+    */
+   if (screen->device_lost) {
+      bs->is_device_lost = true;
       return;
+   }
 
    if (ctx->tc) {
       set_foreach(&bs->active_queries, entry)
