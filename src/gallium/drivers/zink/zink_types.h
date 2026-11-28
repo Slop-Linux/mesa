@@ -1409,6 +1409,8 @@ struct zink_screen {
    simple_mtx_t dt_lock;
 
    bool device_lost;
+   /* device_lost of the VkDevice the screens of this physical device share (get_device) */
+   bool *shared_device_lost;
    int drm_fd;
 #ifdef HAVE_LIBDRM
    struct renderonly *ro;

@@ -619,6 +619,7 @@ post_submit(struct zink_batch_state *bs, struct zink_screen *screen)
       else if (screen->abort_on_hang && !screen->robust_ctx_count)
          /* if nothing can save us, abort */
          abort();
+      *screen->shared_device_lost = true;
       screen->device_lost = true;
    } else if (bs->ctx->batch_states_count > 5000) {
       /* throttle in case something crazy is happening */

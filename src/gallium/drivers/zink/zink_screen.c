@@ -148,6 +148,8 @@ struct zink_device {
    VkDevice dev;
    struct zink_device_info *info;
    simple_mtx_t queue_lock;
+   /* A lost device stays lost: screens created afterwards get a new one. */
+   bool lost;
 };
 
 static simple_mtx_t device_lock = SIMPLE_MTX_INITIALIZER;
@@ -1685,7 +1687,7 @@ zink_destroy_screen(struct pipe_screen *pscreen)
       simple_mtx_lock(&device_lock);
       set_foreach(&device_table, entry) {
          struct zink_device *zdev = (void*)entry->key;
-         if (zdev->pdev == screen->pdev) {
+         if (zdev->dev == screen->dev) {
             zdev->refcount--;
             if (!zdev->refcount) {
                VKSCR(DestroyDevice)(zdev->dev, NULL);
@@ -2856,7 +2858,7 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
 
    set_foreach(&device_table, entry) {
       struct zink_device *zdev = (void*)entry->key;
-      if (zdev->pdev != screen->pdev)
+      if (zdev->pdev != screen->pdev || zdev->lost)
          continue;
       zdev->refcount++;
       simple_mtx_unlock(&device_lock);
@@ -2871,6 +2873,7 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    zdev->refcount = 1;
    zdev->pdev = screen->pdev;
    zdev->dev = dev;
+   zdev->lost = false;
    simple_mtx_init(&zdev->queue_lock, mtx_plain);
    _mesa_set_add(&device_table, zdev);
    simple_mtx_unlock(&device_lock);
@@ -3703,6 +3706,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;
+   screen->shared_device_lost = &zdev->lost;
 
    vk_device_uncompacted_dispatch_table_load(&screen->vk.device,
                                              screen->vk_GetDeviceProcAddr,
