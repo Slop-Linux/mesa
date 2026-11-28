@@ -205,7 +205,11 @@ zink_context_destroy(struct pipe_context *pctx)
    }
    while (screen->last_free_batch_state && screen->last_free_batch_state->next)
       screen->last_free_batch_state = screen->last_free_batch_state->next;
-   if (ctx->bs) {
+   /* A lost batch was ended (zink_end_batch appended it to batch_states) and no new batch was
+    * started, so it is already on the lists merged above; appending it again makes the free list
+    * a cycle and the walk below never ends.
+    */
+   if (ctx->bs && !ctx->bs->is_device_lost) {
       zink_clear_batch_state(ctx, ctx->bs);
       ctx->bs->ctx = NULL;
       if (screen->free_batch_states)
