@@ -219,6 +219,13 @@ typedef enum {
    nir_address_format_32bit_index_64bit_offset,
 
    /**
+    * A bounds-checked 64-bit global address with a 64-bit offset
+    * (SPV_EXT_shader_64bit_indexing): a 64-bit vec3 of the base address, the
+    * size and the offset, the access predicated on offset + bytes <= size.
+    */
+   nir_address_format_64bit_bounded_global_64bit_offset,
+
+   /**
     * An address format which represents generic pointers with a 62-bit
     * pointer and a 2-bit enum in the top two bits.  The top two bits have
     * the following meanings:

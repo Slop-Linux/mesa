@@ -82,7 +82,8 @@ struct spirv_to_nir_options {
    /* VK_EXT_shader_64bit_indexing (VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT): storage buffer access chains
     * index in 64 bits, as with the Shader64BitIndexingEXT execution mode.  With an ssbo_addr_format of
     * nir_address_format_32bit_index_offset such shaders address storage buffers as
-    * nir_address_format_32bit_index_64bit_offset.
+    * nir_address_format_32bit_index_64bit_offset, of nir_address_format_64bit_bounded_global as
+    * nir_address_format_64bit_bounded_global_64bit_offset.
     */
    bool shader_64bit_indexing;
    nir_address_format phys_ssbo_addr_format;

@@ -288,6 +288,8 @@ nir_address_format_bit_size(nir_address_format addr_format)
       return 32;
    case nir_address_format_32bit_index_64bit_offset:
       return 64;
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      return 64;
    case nir_address_format_62bit_generic:
       return 64;
    case nir_address_format_32bit_offset:
@@ -322,6 +324,8 @@ nir_address_format_num_components(nir_address_format addr_format)
       return 3;
    case nir_address_format_32bit_index_64bit_offset:
       return 2;
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      return 3;
    case nir_address_format_62bit_generic:
       return 1;
    case nir_address_format_32bit_offset:
@@ -393,7 +397,8 @@ addr_format_is_global(nir_address_format addr_format,
           addr_format == nir_address_format_2x32bit_global ||
           addr_format == nir_address_format_64bit_global ||
           addr_format == nir_address_format_64bit_global_32bit_offset ||
-          addr_format == nir_address_format_64bit_bounded_global;
+          addr_format == nir_address_format_64bit_bounded_global ||
+          addr_format == nir_address_format_64bit_bounded_global_64bit_offset;
 }
 
 static bool
@@ -428,6 +433,10 @@ addr_to_global(nir_builder *b, nir_def *addr,
       return nir_iadd(b, nir_pack_64_2x32(b, nir_trim_vector(b, addr, 2)),
                       nir_u2u64(b, nir_channel(b, addr, 3)));
 
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      assert(addr->num_components == 3);
+      return nir_iadd(b, nir_channel(b, addr, 0), nir_channel(b, addr, 2));
+
    case nir_address_format_32bit_index_offset:
    case nir_address_format_32bit_index_offset_pack64:
    case nir_address_format_32bit_index_64bit_offset:
@@ -444,16 +453,19 @@ addr_to_global(nir_builder *b, nir_def *addr,
 static bool
 addr_format_needs_bounds_check(nir_address_format addr_format)
 {
-   return addr_format == nir_address_format_64bit_bounded_global;
+   return addr_format == nir_address_format_64bit_bounded_global ||
+          addr_format == nir_address_format_64bit_bounded_global_64bit_offset;
 }
 
 static nir_def *
 addr_is_in_bounds(nir_builder *b, nir_def *addr,
                   nir_address_format addr_format, unsigned size)
 {
+   assert(size > 0);
+   if (addr_format == nir_address_format_64bit_bounded_global_64bit_offset)
+      return nir_ult(b, nir_iadd_imm(b, nir_channel(b, addr, 2), size - 1), nir_channel(b, addr, 1));
    assert(addr_format == nir_address_format_64bit_bounded_global);
    assert(addr->num_components == 4);
-   assert(size > 0);
    return nir_ult(b, nir_iadd_imm(b, nir_channel(b, addr, 3), size - 1),
                   nir_channel(b, addr, 2));
 }
@@ -1754,6 +1766,11 @@ lower_explicit_io_array_length(nir_builder *b, nir_intrinsic_instr *intrin,
       size = nir_channel(b, addr, 2);
       break;
 
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      offset = nir_channel(b, addr, 2);
+      size = nir_channel(b, addr, 1);
+      break;
+
    case nir_address_format_32bit_index_offset:
    case nir_address_format_32bit_index_offset_pack64:
    case nir_address_format_32bit_index_64bit_offset:
@@ -1808,6 +1825,8 @@ addr_format_for(nir_address_format addr_format, const nir_def *addr)
 {
    if (addr_format == nir_address_format_32bit_index_offset && addr->bit_size == 64)
       return nir_address_format_32bit_index_64bit_offset;
+   if (addr_format == nir_address_format_64bit_bounded_global && addr->bit_size == 64)
+      return nir_address_format_64bit_bounded_global_64bit_offset;
    return addr_format;
 }
 
@@ -2318,6 +2337,7 @@ nir_address_format_null_value(nir_address_format addr_format)
       [nir_address_format_64bit_global] = { { 0 } },
       [nir_address_format_64bit_global_32bit_offset] = { { 0 } },
       [nir_address_format_64bit_bounded_global] = { { 0 } },
+      [nir_address_format_64bit_bounded_global_64bit_offset] = { { 0 } },
       [nir_address_format_32bit_index_offset] = { { .u32 = ~0 }, { .u32 = ~0 } },
       [nir_address_format_32bit_index_offset_pack64] = { { .u64 = ~0ull } },
       [nir_address_format_vec2_index_32bit_offset] = { { .u32 = ~0 }, { .u32 = ~0 }, { .u32 = ~0 } },
@@ -2342,6 +2362,7 @@ nir_build_addr_ieq(nir_builder *b, nir_def *addr0, nir_def *addr1,
    case nir_address_format_64bit_global:
    case nir_address_format_64bit_bounded_global:
    case nir_address_format_32bit_index_64bit_offset:
+   case nir_address_format_64bit_bounded_global_64bit_offset:
    case nir_address_format_32bit_index_offset:
    case nir_address_format_vec2_index_32bit_offset:
    case nir_address_format_32bit_offset:
@@ -2390,6 +2411,7 @@ nir_build_addr_isub(nir_builder *b, nir_def *addr0, nir_def *addr1,
       assert(addr1->num_components == 1);
       return nir_u2u64(b, nir_isub(b, nir_u2u32(b, addr0), nir_u2u32(b, addr1)));
 
+   case nir_address_format_64bit_bounded_global_64bit_offset:
    case nir_address_format_64bit_global_32bit_offset:
    case nir_address_format_64bit_bounded_global:
       return nir_isub(b, addr_to_global(b, addr0, addr_format),
@@ -2457,6 +2479,11 @@ nir_build_addr_iadd(nir_builder *b, nir_def *addr,
       assert(addr->num_components == 2);
       assert(addr->bit_size == offset->bit_size);
       return nir_vector_insert_imm(b, addr, nir_iadd(b, nir_channel(b, addr, 1), offset), 1);
+
+   case nir_address_format_64bit_bounded_global_64bit_offset:
+      assert(addr->num_components == 3);
+      assert(addr->bit_size == offset->bit_size);
+      return nir_vector_insert_imm(b, addr, nir_iadd(b, nir_channel(b, addr, 2), offset), 2);
 
    case nir_address_format_32bit_index_offset_pack64:
       assert(addr->num_components == 1);

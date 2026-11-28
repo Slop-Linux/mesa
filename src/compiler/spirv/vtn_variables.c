@@ -1944,6 +1944,8 @@ vtn_mode_to_address_format(struct vtn_builder *b, enum vtn_variable_mode mode)
    case vtn_variable_mode_ssbo:
       if (b->ssbo_64bit_indexing && b->options->ssbo_addr_format == nir_address_format_32bit_index_offset)
          return nir_address_format_32bit_index_64bit_offset;
+      if (b->ssbo_64bit_indexing && b->options->ssbo_addr_format == nir_address_format_64bit_bounded_global)
+         return nir_address_format_64bit_bounded_global_64bit_offset;
       return b->options->ssbo_addr_format;
 
    case vtn_variable_mode_phys_ssbo:
