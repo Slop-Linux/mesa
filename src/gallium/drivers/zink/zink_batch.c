@@ -827,7 +827,10 @@ submit_queue(void *data, void *gdata, int thread_index)
    VkSemaphore *sem = bs->signal_semaphores.data;
    set_foreach(&bs->dmabuf_exports, entry) {
       struct zink_resource *res = (void*)entry->key;
-      if (res->obj->exportable_dmabuf) {
+      /* A failed submission never signals its semaphores: exporting one as a sync file
+       * (VK_SYNC_WAIT_PENDING) would block forever.
+       */
+      if (res->obj->exportable_dmabuf && !bs->is_device_lost) {
          for (; res; res = zink_resource(res->base.b.next))
             zink_screen_import_dmabuf_semaphore(screen, res, sem[i++]);
       }
