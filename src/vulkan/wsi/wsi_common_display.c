@@ -180,6 +180,12 @@ typedef struct wsi_display_connector {
    bool                         active;
    bool                         imported;
    int                          refcount; /* swapchains using this connector */
+   /* Swapchains presenting to this connector, and the image whose page flip
+    * is in flight on its CRTC.  Only one non-blocking commit can be pending
+    * per CRTC; the others stay QUEUED until its page flip event arrives.
+    */
+   struct list_head             chains;
+   struct wsi_display_image     *flip_pending;
    struct list_head             display_modes;
    wsi_display_mode             *current_mode;
    drmModeModeInfo              current_drm_mode;
@@ -511,6 +517,7 @@ struct wsi_display_swapchain {
    struct wsi_swapchain            base;
    struct wsi_display              *wsi;
    VkIcdSurfaceDisplay             *surface;
+   struct list_head                connector_link; /* wsi_display_connector::chains */
    uint64_t                        flip_sequence;
    VkResult                        status;
 
@@ -699,6 +706,7 @@ wsi_display_alloc_connector(struct wsi_display *wsi,
    connector->active = false;
    connector->imported = imported;
    connector->has_vblank = true;
+   list_inithead(&connector->chains);
    list_inithead(&connector->display_modes);
    list_addtail(&connector->list, &wsi->connectors);
 
@@ -1890,6 +1898,29 @@ wsi_display_drop_master(struct wsi_display *wsi)
    return 0;
 }
 
+static int
+wsi_display_wait_for_event(struct wsi_display *wsi, uint64_t timeout_ns);
+
+static VkResult
+_wsi_display_queue_next(struct wsi_swapchain *drv_chain);
+
+/*
+ * Commit the next queued image of the swapchains on this connector, in list
+ * order, until one page flip is in flight.  Call with wait_mutex held.
+ */
+static void
+wsi_display_connector_queue_next(wsi_display_connector *connector)
+{
+   list_for_each_entry(struct wsi_display_swapchain, chain,
+                       &connector->chains, connector_link) {
+      if (connector->flip_pending)
+         break;
+      VkResult result = _wsi_display_queue_next(&chain->base);
+      if (result != VK_SUCCESS)
+         chain->status = result;
+   }
+}
+
 static VkResult
 wsi_display_swapchain_destroy(struct wsi_swapchain *drv_chain,
                               const VkAllocationCallbacks *allocator)
@@ -1897,6 +1928,19 @@ wsi_display_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_display_swapchain *chain =
       (struct wsi_display_swapchain *) drv_chain;
    struct wsi_display *wsi = chain->wsi;
+   wsi_display_mode *display_mode =
+      wsi_display_mode_from_handle(chain->surface->displayMode);
+   wsi_display_connector *connector = display_mode->connector;
+
+   /* Let our page flip in flight complete before its image goes away, then
+    * hand the CRTC to the other swapchains on the connector.
+    */
+   mtx_lock(&wsi->wait_mutex);
+   while (connector->flip_pending && connector->flip_pending->chain == chain)
+      wsi_display_wait_for_event(wsi, wsi_rel_to_abs_time(1000000000ull));
+   list_del(&chain->connector_link);
+   wsi_display_connector_queue_next(connector);
+   mtx_unlock(&wsi->wait_mutex);
 
    _wsi_display_cleanup_state(chain);
 
@@ -1906,8 +1950,6 @@ wsi_display_swapchain_destroy(struct wsi_swapchain *drv_chain,
    mtx_destroy(&chain->present_id_mutex);
    u_cnd_monotonic_destroy(&chain->present_id_cond);
 
-   wsi_display_mode *display_mode =
-      wsi_display_mode_from_handle(chain->surface->displayMode);
    if (p_atomic_dec_zero(&display_mode->connector->refcount))
       display_mode->connector->crtc_id = 0;
 
@@ -1949,9 +1991,6 @@ wsi_display_idle_old_displaying(struct wsi_display_image *active_image)
          chain->images[i].state = WSI_IMAGE_IDLE;
       }
 }
-
-static VkResult
-_wsi_display_queue_next(struct wsi_swapchain *drv_chain);
 
 static uint64_t
 widen_32_to_64(uint32_t narrow, uint64_t near)
@@ -2073,10 +2112,15 @@ wsi_display_page_flip_handler2(int fd,
 
    wsi_display_idle_old_displaying(image);
 
-   /* Send the next queued atomic commit now that one has completed. */
-   VkResult result = _wsi_display_queue_next(&(chain->base));
-   if (result != VK_SUCCESS)
-      chain->status = result;
+   /* Send the next queued atomic commit now that one has completed.  The
+    * other swapchains on this connector go first, so that chains presenting
+    * to the same CRTC take turns.
+    */
+   if (connector->flip_pending == image)
+      connector->flip_pending = NULL;
+   list_del(&chain->connector_link);
+   list_addtail(&chain->connector_link, &connector->chains);
+   wsi_display_connector_queue_next(connector);
 }
 
 static void wsi_display_fence_event_handler(struct wsi_display_fence *fence,
@@ -3086,6 +3130,12 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
       if (!image)
          return VK_SUCCESS;
 
+      /* Another swapchain on this connector has a page flip in flight; its
+       * page flip event commits this image (wsi_display_connector_queue_next).
+       */
+      if (connector->flip_pending)
+         return VK_SUCCESS;
+
       if (image->fence) {
          image->fence->image = NULL;
          wsi_display_fence_destroy(image->fence);
@@ -3223,6 +3273,23 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
       if (ret == 0) {
          image->state = WSI_IMAGE_FLIPPING;
          connector->active = true;
+         connector->flip_pending = image;
+         return VK_SUCCESS;
+      }
+
+      if (ret == -EBUSY) {
+         /* A commit from outside this wsi_display is still in flight on the
+          * CRTC (the DRM core rejects a second DRM_MODE_ATOMIC_NONBLOCK
+          * commit).  Keep the image and commit it after the next vblank.
+          */
+         uint64_t frame_queued;
+         image->fence = wsi_display_fence_alloc(wsi, -1);
+         image->fence->connector = connector;
+         image->fence->image = image;
+         wsi_register_vblank_event(image->fence, chain->base.wsi,
+                                   wsi_display_connector_to_handle(connector),
+                                   0, connector->last_frame + 1, &frame_queued);
+         image->state = WSI_IMAGE_WAITING;
          return VK_SUCCESS;
       }
 
@@ -3551,6 +3618,10 @@ wsi_display_surface_create_swapchain(
     */
    if (create_info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
       wsi_display_set_hdr_metadata(&chain->base, &chain->hdr_metadata);
+
+   mtx_lock(&wsi->wait_mutex);
+   list_addtail(&chain->connector_link, &display_mode->connector->chains);
+   mtx_unlock(&wsi->wait_mutex);
 
    *swapchain_out = &chain->base;
 
