@@ -286,8 +286,22 @@ static enum pipe_reset_status
 zink_get_device_reset_status(struct pipe_context *pctx)
 {
    struct zink_context *ctx = zink_context(pctx);
+   struct zink_screen *screen = zink_screen(pctx->screen);
 
    enum pipe_reset_status status = PIPE_NO_RESET;
+
+   /* Work lost after the last submission or wait is only seen by the next one: an idle context
+    * would never notice. vkWaitSemaphores runs the driver's device status check
+    * (vk_device_check_status) even for a wait that is already satisfied.
+    */
+   if (!screen->device_lost) {
+      uint64_t value = 0;
+      VkSemaphoreWaitInfo wi = {
+         VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, NULL, 0, 1, &screen->sem, &value
+      };
+      zink_screen_handle_vkresult(screen, VKSCR(WaitSemaphores)(screen->dev, &wi, 0));
+   }
+   check_device_lost(ctx);
 
    if (ctx->is_device_lost) {
       // Since we don't know what really happened to the hardware, just
