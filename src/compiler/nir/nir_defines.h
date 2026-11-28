@@ -210,6 +210,15 @@ typedef enum {
    nir_address_format_vec2_index_32bit_offset,
 
    /**
+    * An address format which is comprised of a 64-bit vec2 where the first
+    * component is a 32-bit buffer index (zero-extended) and the second is a
+    * 64-bit offset (SPV_EXT_shader_64bit_indexing): load_ssbo / store_ssbo /
+    * ssbo_atomic take a 32-bit index and a 64-bit offset, get_ssbo_size of
+    * the array length is 64-bit.
+    */
+   nir_address_format_32bit_index_64bit_offset,
+
+   /**
     * An address format which represents generic pointers with a 62-bit
     * pointer and a 2-bit enum in the top two bits.  The top two bits have
     * the following meanings:

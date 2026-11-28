@@ -52,7 +52,7 @@ rewrite_offset(nir_builder *b, nir_intrinsic_instr *instr,
    nir_def *max_access_offset =
       nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
    nir_def *offset =
-      nir_bcsel(b, nir_uge(b, max_access_offset, size), nir_imm_int(b, 0),
+      nir_bcsel(b, nir_uge(b, max_access_offset, size), nir_imm_intN_t(b, 0, size->bit_size),
                 instr->src[offset_src].ssa);
 
    /* Rewrite offset */
@@ -122,7 +122,7 @@ lower_buffer_load(nir_builder *b, nir_intrinsic_instr *instr)
    if (instr->intrinsic == nir_intrinsic_load_ubo) {
       size = nir_get_ubo_size(b, 32, index);
    } else {
-      size = nir_get_ssbo_size(b, 32, index);
+      size = nir_get_ssbo_size(b, nir_src_bit_size(instr->src[1]), index);
    }
 
    rewrite_offset(b, instr, type_sz, 1, size);
@@ -133,13 +133,13 @@ lower_buffer_store(nir_builder *b, nir_intrinsic_instr *instr)
 {
    uint32_t type_sz = nir_src_bit_size(instr->src[0]) / 8;
    predicate_offset(b, instr, type_sz, 2,
-                    nir_get_ssbo_size(b, 32, instr->src[1].ssa));
+                    nir_get_ssbo_size(b, nir_src_bit_size(instr->src[2]), instr->src[1].ssa));
 }
 
 static void
 lower_buffer_atomic(nir_builder *b, nir_intrinsic_instr *instr)
 {
-   predicate_offset(b, instr, 4, 1, nir_get_ssbo_size(b, 32, instr->src[0].ssa));
+   predicate_offset(b, instr, 4, 1, nir_get_ssbo_size(b, nir_src_bit_size(instr->src[1]), instr->src[0].ssa));
 }
 
 static void

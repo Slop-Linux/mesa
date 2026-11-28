@@ -469,9 +469,14 @@ vtn_pointer_dereference(struct vtn_builder *b,
     * we can treat all accesses as in-bounds regardless of whether the shader
     * used OpInBoundsAccessChain.
     */
-   const bool in_bounds = deref_chain->in_bounds ||
-                          base->mode == vtn_variable_mode_ubo ||
-                          base->mode == vtn_variable_mode_ssbo;
+   const bool in_bounds = (deref_chain->in_bounds ||
+                           base->mode == vtn_variable_mode_ubo ||
+                           base->mode == vtn_variable_mode_ssbo) &&
+                          /* In-bounds array offsets are multiplied in 32 bits (nir_lower_explicit_io): storage
+                           * buffers of Shader64BitIndexingEXT shaders reach past 4 GiB.
+                           */
+                          !(b->ssbo_64bit_indexing && (base->mode == vtn_variable_mode_ssbo ||
+                                                       base->mode == vtn_variable_mode_phys_ssbo));
 
    if (idx == 0 && deref_chain->ptr_as_array) {
       /* We start with a deref cast to get the stride.  Hopefully, we'll be
@@ -1937,6 +1942,8 @@ vtn_mode_to_address_format(struct vtn_builder *b, enum vtn_variable_mode mode)
       return b->options->ubo_addr_format;
 
    case vtn_variable_mode_ssbo:
+      if (b->ssbo_64bit_indexing && b->options->ssbo_addr_format == nir_address_format_32bit_index_offset)
+         return nir_address_format_32bit_index_64bit_offset;
       return b->options->ssbo_addr_format;
 
    case vtn_variable_mode_phys_ssbo:
@@ -3191,8 +3198,9 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       };
       struct vtn_pointer *array = vtn_pointer_dereference(b, ptr, &chain);
 
+      /* A 64-bit result type: SPV_EXT_shader_64bit_indexing. */
       nir_def *array_length =
-         nir_deref_buffer_array_length(&b->nb, 32,
+         nir_deref_buffer_array_length(&b->nb, glsl_get_bit_size(vtn_get_type(b, w[1])->type),
                                        vtn_pointer_to_ssa(b, array),
                                        .access=ptr->access | struct_type->access);
 

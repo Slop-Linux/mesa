@@ -138,6 +138,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .Kernel = true,
    .Linkage = true,
    .LongVectorEXT = true,
+   .Shader64BitIndexingEXT = true,
    .LiteralSampler = true,
    .Matrix = true,
    .MeshShadingEXT = true,
@@ -6201,6 +6202,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       b->shader->info.maximally_reconverges = true;
       break;
 
+   case SpvExecutionModeShader64BitIndexingEXT:
+      b->ssbo_64bit_indexing = true;
+      break;
+
    case SpvExecutionModeLocalSizeId:
    case SpvExecutionModeLocalSizeHintId:
    case SpvExecutionModeSubgroupsPerWorkgroupId:
@@ -7652,6 +7657,7 @@ vtn_create_builder(const uint32_t *words, size_t word_count,
 
    b->options = dup_options;
    b->values = vtn_zalloc_array(b, struct vtn_value, value_id_bound);
+   b->ssbo_64bit_indexing = options->shader_64bit_indexing;
 
    if (b->options->capabilities != NULL)
       b->supported_capabilities = *b->options->capabilities;

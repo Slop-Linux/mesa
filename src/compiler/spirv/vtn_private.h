@@ -732,6 +732,9 @@ struct vtn_builder {
    /* when a physical memory model is choosen */
    bool physical_ptrs;
 
+   /* Storage buffer access chains index in 64 bits (Shader64BitIndexingEXT, spirv_to_nir_options::shader_64bit_indexing). */
+   bool ssbo_64bit_indexing;
+
    /* memory model specified by OpMemoryModel */
    unsigned mem_model;
 
