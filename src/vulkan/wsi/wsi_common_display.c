@@ -205,6 +205,10 @@ typedef struct wsi_display_connector {
    bool                         has_vblank;
    uint64_t                     last_frame;
    uint64_t                     last_nsec;
+   /* SRC_W, SRC_H, CRTC_X, CRTC_Y, CRTC_W, CRTC_H of the last commit: an
+    * asynchronous flip may change FB_ID only.
+    */
+   int64_t                      plane_geometry[6];
 } wsi_display_connector;
 
 struct wsi_display {
@@ -512,6 +516,7 @@ struct wsi_display_image {
    struct wsi_display_fence        *fence;
    uint64_t                        minimum_ns;
    VkPresentModeKHR                present_mode; /* of the vkQueuePresentKHR that queued it */
+   bool                            async_flip; /* committed with DRM_MODE_PAGE_FLIP_ASYNC */
 };
 
 struct wsi_display_swapchain {
@@ -1311,16 +1316,31 @@ wsi_display_surface_get_support(VkIcdSurfaceBase *surface,
    return VK_SUCCESS;
 }
 
-/* Without asynchronous page flips every present takes effect at a vblank:
- * FIFO queues, MAILBOX replaces a queued image that was not committed yet,
- * FIFO_LATEST_READY commits the newest queued image that finished rendering
- * (_wsi_display_queue_next).
+/* A synchronous page flip takes effect at a vblank: FIFO queues, MAILBOX
+ * replaces a queued image that was not committed yet, FIFO_LATEST_READY
+ * commits the newest queued image that finished rendering
+ * (_wsi_display_queue_next).  With DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, IMMEDIATE
+ * replaces queued images as MAILBOX does and commits with
+ * DRM_MODE_PAGE_FLIP_ASYNC; FIFO_RELAXED queues as FIFO does and commits
+ * asynchronously an image that missed the vblank after the last flip.
  */
 static const VkPresentModeKHR wsi_display_present_modes[] = {
    VK_PRESENT_MODE_FIFO_KHR,
    VK_PRESENT_MODE_FIFO_LATEST_READY_KHR,
    VK_PRESENT_MODE_MAILBOX_KHR,
+   VK_PRESENT_MODE_IMMEDIATE_KHR,
+   VK_PRESENT_MODE_FIFO_RELAXED_KHR,
 };
+
+static unsigned
+wsi_display_present_mode_count(struct wsi_display *wsi)
+{
+   uint64_t cap;
+
+   if (drmGetCap(wsi->fd, DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, &cap) == 0 && cap)
+      return ARRAY_SIZE(wsi_display_present_modes);
+   return ARRAY_SIZE(wsi_display_present_modes) - 2;
+}
 
 static VkResult
 wsi_display_surface_get_capabilities(VkIcdSurfaceBase *surface_base,
@@ -1452,25 +1472,26 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* All present modes of a display surface are vblank-synchronized
-          * page flips of the same images, so a swapchain switches freely
-          * between them.
+         /* All present modes of a display surface are page flips of the
+          * same images, so a swapchain switches freely between them.
           */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
+         const unsigned mode_count = wsi_display_present_mode_count(
+            (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY]);
          if (compat->pPresentModes) {
             /* The queried mode first, so that a short array still holds it. */
             assert(present_mode);
             uint32_t n = 0;
             if (n < compat->presentModeCount)
                compat->pPresentModes[n++] = present_mode->presentMode;
-            for (unsigned i = 0; i < ARRAY_SIZE(wsi_display_present_modes); i++) {
+            for (unsigned i = 0; i < mode_count; i++) {
                if (n < compat->presentModeCount &&
                    wsi_display_present_modes[i] != present_mode->presentMode)
                   compat->pPresentModes[n++] = wsi_display_present_modes[i];
             }
             compat->presentModeCount = n;
          } else {
-            compat->presentModeCount = ARRAY_SIZE(wsi_display_present_modes);
+            compat->presentModeCount = mode_count;
          }
          break;
       }
@@ -1700,8 +1721,10 @@ wsi_display_surface_get_present_modes(VkIcdSurfaceBase *surface,
 {
    VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, conn,
                           present_modes, present_mode_count);
+   const unsigned mode_count = wsi_display_present_mode_count(
+      (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY]);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(wsi_display_present_modes); i++) {
+   for (unsigned i = 0; i < mode_count; i++) {
       vk_outarray_append_typed(VkPresentModeKHR, &conn, present) {
          *present = wsi_display_present_modes[i];
       }
@@ -3158,6 +3181,15 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
    const int64_t dst_x = wsi_display_gravity_offset(chain->gravity_x, mode->hdisplay, dst_w);
    const int64_t dst_y = wsi_display_gravity_offset(chain->gravity_y, mode->vdisplay, dst_h);
 
+   const int64_t geometry[6] = { extent.width, extent.height, dst_x, dst_y, dst_w, dst_h };
+
+   /* An asynchronous page flip changes FB_ID only: the DRM core rejects
+    * any other property change (drm_atomic_set_property).
+    */
+   if (image->async_flip && !test_only && !(flags & DRM_MODE_ATOMIC_ALLOW_MODESET) &&
+       !memcmp(geometry, connector->plane_geometry, sizeof(geometry)))
+      flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+
    const uint32_t *prop = connector->plane_property;
    drmModeAtomicAddProperty(req, plane_id, prop[FB_ID], image->fb_id);
    drmModeAtomicAddProperty(req, plane_id, prop[CRTC_ID], crtc_id);
@@ -3178,6 +3210,9 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
    ret = drmModeAtomicCommit(fd, req, flags, image);
    if (ret)
       goto out;
+
+   if (!test_only)
+      memcpy(connector->plane_geometry, geometry, sizeof(geometry));
 
 out:
    drmModeAtomicFree(req);
@@ -3425,6 +3460,14 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
       if (!connector->active && !image->minimum_ns)
          image->minimum_ns = os_time_get_nano();
 
+      /* IMMEDIATE flips at once; FIFO_RELAXED when the vblank after the
+       * last flip passed without one.
+       */
+      image->async_flip = image->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+      if (image->present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR && connector->last_nsec)
+         image->async_flip = (int64_t)(os_time_get_nano() - connector->last_nsec) >
+                             1000000000.0 / wsi_display_mode_refresh(display_mode);
+
       int ret = drm_atomic_commit(connector, image, false, false);
 
       /* A commit that is not one of this wsi_display's page flips is still
@@ -3546,8 +3589,11 @@ wsi_display_queue_present(struct wsi_swapchain *drv_chain,
    image->state = WSI_IMAGE_QUEUED;
    image->present_mode = chain->base.present_mode;
 
-   /* MAILBOX: the new image replaces the ones still waiting to be committed. */
-   if (image->present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+   /* MAILBOX, IMMEDIATE: the new image replaces the ones still waiting to be
+    * committed.
+    */
+   if (image->present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+       image->present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
       for (uint32_t i = 0; i < chain->base.image_count; i++) {
          struct wsi_display_image *tmp_image = &chain->images[i];
          if (tmp_image != image && tmp_image->state == WSI_IMAGE_QUEUED)
