@@ -532,6 +532,15 @@ struct wsi_display_swapchain {
    uint64_t                        present_id;
    VkResult                        present_id_error;
 
+   /* Shared present mode: image 0 stays acquired and is presented any number
+    * of times; presented again after the page flip in flight when shared_queued.
+    */
+   bool                            shared;
+   bool                            shared_acquired;
+   bool                            shared_queued;
+   uint64_t                        shared_present_id;
+   struct wsi_image_timing_request shared_timing_request;
+
    /* A unique ID for the color outcome of the swapchain. A serial of 0 means unset/default. */
    uint64_t                        color_outcome_serial;
    VkHdrMetadataEXT                hdr_metadata;
@@ -567,9 +576,6 @@ struct wsi_display_sync {
 };
 
 static uint64_t fence_sequence;
-
-static void
-_wsi_display_cleanup_state(struct wsi_display_swapchain *chain);
 
 ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_display_mode, VkDisplayModeKHR)
 ICD_DEFINE_NONDISP_HANDLE_CASTS(wsi_display_connector, VkDisplayKHR)
@@ -1319,7 +1325,10 @@ wsi_display_surface_get_support(VkIcdSurfaceBase *surface,
 /* A synchronous page flip takes effect at a vblank: FIFO queues, MAILBOX
  * replaces a queued image that was not committed yet, FIFO_LATEST_READY
  * commits the newest queued image that finished rendering
- * (_wsi_display_queue_next).  With DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, IMMEDIATE
+ * (_wsi_display_queue_next).  The shared present modes flip to their one
+ * image at every present; the plane scans it out at every refresh, so its
+ * content keeps reaching the screen (SHARED_CONTINUOUS_REFRESH).  With
+ * DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, IMMEDIATE
  * replaces queued images as MAILBOX does and commits with
  * DRM_MODE_PAGE_FLIP_ASYNC; FIFO_RELAXED queues as FIFO does and commits
  * asynchronously an image that missed the vblank after the last flip.
@@ -1328,6 +1337,8 @@ static const VkPresentModeKHR wsi_display_present_modes[] = {
    VK_PRESENT_MODE_FIFO_KHR,
    VK_PRESENT_MODE_FIFO_LATEST_READY_KHR,
    VK_PRESENT_MODE_MAILBOX_KHR,
+   VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR,
+   VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR,
    VK_PRESENT_MODE_IMMEDIATE_KHR,
    VK_PRESENT_MODE_FIFO_RELAXED_KHR,
 };
@@ -1434,6 +1445,12 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
       result = wsi_display_surface_get_surface_counters(&counters->supported_surface_counters);
    }
 
+   /* A shared present mode has its one image. */
+   if (present_mode && wsi_present_mode_is_shared(present_mode->presentMode)) {
+      caps->surfaceCapabilities.minImageCount = 1;
+      caps->surfaceCapabilities.maxImageCount = 1;
+   }
+
    vk_foreach_struct(ext, caps->pNext) {
       switch (ext->sType) {
       case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
@@ -1472,27 +1489,38 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* All present modes of a display surface are page flips of the
-          * same images, so a swapchain switches freely between them.
+         /* The non-shared present modes of a display surface are page flips
+          * of the same images, so a swapchain switches freely between them;
+          * a shared one is compatible only with itself.
           */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
          const unsigned mode_count = wsi_display_present_mode_count(
             (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY]);
-         if (compat->pPresentModes) {
-            /* The queried mode first, so that a short array still holds it. */
-            assert(present_mode);
-            uint32_t n = 0;
-            if (n < compat->presentModeCount)
-               compat->pPresentModes[n++] = present_mode->presentMode;
-            for (unsigned i = 0; i < mode_count; i++) {
-               if (n < compat->presentModeCount &&
-                   wsi_display_present_modes[i] != present_mode->presentMode)
-                  compat->pPresentModes[n++] = wsi_display_present_modes[i];
-            }
-            compat->presentModeCount = n;
-         } else {
-            compat->presentModeCount = mode_count;
+         assert(present_mode);
+         const bool shared = wsi_present_mode_is_shared(present_mode->presentMode);
+         VkPresentModeKHR compatible[ARRAY_SIZE(wsi_display_present_modes)];
+         uint32_t n = 0;
+         /* The queried mode first, so that a short array still holds it. */
+         compatible[n++] = present_mode->presentMode;
+         for (unsigned i = 0; i < mode_count && !shared; i++) {
+            if (wsi_display_present_modes[i] != present_mode->presentMode &&
+                !wsi_present_mode_is_shared(wsi_display_present_modes[i]))
+               compatible[n++] = wsi_display_present_modes[i];
          }
+         if (compat->pPresentModes) {
+            compat->presentModeCount = MIN2(compat->presentModeCount, n);
+            memcpy(compat->pPresentModes, compatible,
+                   compat->presentModeCount * sizeof(compatible[0]));
+         } else {
+            compat->presentModeCount = n;
+         }
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR: {
+         VkSharedPresentSurfaceCapabilitiesKHR *shared_caps = (void *)ext;
+         shared_caps->sharedPresentSupportedUsageFlags =
+            caps->surfaceCapabilities.supportedUsageFlags;
          break;
       }
 
@@ -1989,6 +2017,10 @@ wsi_display_wait_for_event(struct wsi_display *wsi, uint64_t timeout_ns);
 static VkResult
 _wsi_display_queue_next(struct wsi_swapchain *drv_chain);
 
+static int
+drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *image, bool test_only,
+                  bool blocking);
+
 /*
  * Commit the next queued image of the swapchains on this connector, in list
  * order, until one page flip is in flight.  Call with wait_mutex held.
@@ -2023,11 +2055,34 @@ wsi_display_swapchain_destroy(struct wsi_swapchain *drv_chain,
    mtx_lock(&wsi->wait_mutex);
    while (connector->flip_pending && connector->flip_pending->chain == chain)
       wsi_display_wait_for_event(wsi, wsi_rel_to_abs_time(1000000000ull));
+
+   /* A swapchain that set HDR metadata or a colorspace puts the connector
+    * back to sRGB / SDR for whoever comes next, with a commit of its first
+    * image.  That commit's page flip event carries the image, so it is a
+    * page flip of this swapchain like the others: wait for it before the
+    * images are freed.
+    */
+   if (chain->color_outcome_serial) {
+      struct wsi_display_image *image = &chain->images[0];
+
+      while (connector->flip_pending)
+         wsi_display_wait_for_event(wsi, wsi_rel_to_abs_time(1000000000ull));
+      chain->color_outcome_serial = 0;
+      chain->base.image_info.color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+      image->present_id = 0;
+      memset(&image->timing_request, 0, sizeof(image->timing_request));
+      image->async_flip = false;
+      if (drm_atomic_commit(connector, image, false, false) == 0) {
+         image->state = WSI_IMAGE_FLIPPING;
+         connector->flip_pending = image;
+      }
+      while (connector->flip_pending && connector->flip_pending->chain == chain)
+         wsi_display_wait_for_event(wsi, wsi_rel_to_abs_time(1000000000ull));
+   }
+
    list_del(&chain->connector_link);
    wsi_display_connector_queue_next(connector);
    mtx_unlock(&wsi->wait_mutex);
-
-   _wsi_display_cleanup_state(chain);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       wsi_display_image_finish(drv_chain, &chain->images[i]);
@@ -2226,6 +2281,15 @@ wsi_display_page_flip_handler2(int fd,
 
    wsi_display_idle_old_displaying(image);
 
+   /* A present of the shared image while it was flipping. */
+   if (chain->shared_queued) {
+      chain->shared_queued = false;
+      image->present_id = chain->shared_present_id;
+      image->timing_request = chain->shared_timing_request;
+      image->flip_sequence = ++chain->flip_sequence;
+      image->state = WSI_IMAGE_QUEUED;
+   }
+
    /* Send the next queued atomic commit now that one has completed.  The
     * other swapchains on this connector go first, so that chains presenting
     * to the same CRTC take turns.
@@ -2383,6 +2447,12 @@ wsi_display_acquire_next_image(struct wsi_swapchain *drv_chain,
    if (chain->status != VK_SUCCESS)
       return chain->status;
 
+   /* The shared image stays acquired from its first acquisition on. */
+   if (chain->shared_acquired) {
+      *image_index = 0;
+      return chain->status;
+   }
+
    uint64_t timeout = info->timeout;
    if (timeout != 0 && timeout != UINT64_MAX)
       timeout = wsi_rel_to_abs_time(timeout);
@@ -2394,6 +2464,7 @@ wsi_display_acquire_next_image(struct wsi_swapchain *drv_chain,
             *image_index = i;
             wsi_display_debug("image %d available\n", i);
             chain->images[i].state = WSI_IMAGE_DRAWING;
+            chain->shared_acquired = chain->shared;
             result = VK_SUCCESS;
             goto done;
          }
@@ -3220,30 +3291,6 @@ out:
    return ret;
 }
 
-static void
-_wsi_display_cleanup_state(struct wsi_display_swapchain *chain)
-{
-   VkIcdSurfaceDisplay *surface = chain->surface;
-   wsi_display_mode *display_mode =
-      wsi_display_mode_from_handle(surface->displayMode);
-   wsi_display_connector *connector = display_mode->connector;
-
-   /* Reset our color outcome to defaults, and update the state.
-    * We need to clean up after our mess, for any other compositors,
-    * etc that come after us that may not be aware of properties
-    * we have set.
-    * We can do this by just setting ourselves back to sRGB and therefore
-    * SDR and updating like normal.
-    * We only need to do this if we have a color outcome serial that isn't
-    * 0, the default.
-    */
-   if (chain->color_outcome_serial) {
-      chain->color_outcome_serial = 0;
-      chain->base.image_info.color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      drm_atomic_commit(connector, &chain->images[0], false, false);
-   }
-}
-
 /*
  * Check to see if the kernel has no flip queued and if there's an image
  * waiting to be displayed.
@@ -3555,6 +3602,13 @@ wsi_display_poll_refresh_duration(struct wsi_swapchain *drv_chain, uint64_t *int
    return refresh_ns;
 }
 
+/* VK_KHR_shared_presentable_image: the status of the shared image's swapchain. */
+static VkResult
+wsi_display_get_status(struct wsi_swapchain *drv_chain)
+{
+   return ((struct wsi_display_swapchain *) drv_chain)->status;
+}
+
 static VkResult
 wsi_display_queue_present(struct wsi_swapchain *drv_chain,
                           uint32_t image_index,
@@ -3571,13 +3625,36 @@ wsi_display_queue_present(struct wsi_swapchain *drv_chain,
    if (chain->status != VK_SUCCESS)
       return chain->status;
 
+   mtx_lock(&wsi->wait_mutex);
+
+   /* The shared image flips again after its page flip in flight. */
+   if (chain->shared && image->state == WSI_IMAGE_FLIPPING) {
+      /* A queued presentation it replaces completes as a discarded one. */
+      if (chain->shared_queued && chain->shared_timing_request.serial) {
+         wsi_swapchain_present_timing_notify_completion(
+               &chain->base, chain->shared_timing_request.serial, 0, &image->base);
+      }
+      chain->shared_queued = true;
+      chain->shared_present_id = present_id;
+      chain->shared_timing_request = chain->timing_request;
+      memset(&chain->timing_request, 0, sizeof(chain->timing_request));
+      mtx_unlock(&wsi->wait_mutex);
+      return chain->status;
+   }
+
+   /* The shared image queued and not committed yet: this presentation
+    * replaces that one, which completes as a discarded one.
+    */
+   if (image->state == WSI_IMAGE_QUEUED && image->timing_request.serial) {
+      wsi_swapchain_present_timing_notify_completion(
+            &chain->base, image->timing_request.serial, 0, &image->base);
+   }
+
    image->present_id = present_id;
    image->timing_request = chain->timing_request;
 
-   assert(image->state == WSI_IMAGE_DRAWING);
+   assert(image->state == WSI_IMAGE_DRAWING || chain->shared);
    wsi_display_debug("present %d\n", image_index);
-
-   mtx_lock(&wsi->wait_mutex);
 
    /* Make sure that the page flip handler is processed in finite time if using present wait
     * or presentation time. */
@@ -3772,6 +3849,8 @@ wsi_display_surface_create_swapchain(
    chain->base.set_hdr_metadata = wsi_display_set_hdr_metadata;
    chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, create_info);
    chain->base.image_count = num_images;
+   chain->base.get_status = wsi_display_get_status;
+   chain->shared = wsi_present_mode_is_shared(chain->base.present_mode);
    chain->color_outcome_serial = 0;
 
    chain->wsi = wsi;
