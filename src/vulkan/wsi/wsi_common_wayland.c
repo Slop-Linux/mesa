@@ -214,6 +214,20 @@ struct wsi_wl_swapchain {
    bool legacy_fifo_ready;
    bool next_present_force_wait_barrier;
 
+   /* Shared present modes: one image, re-committed by every present. In SHARED_CONTINUOUS_REFRESH a thread
+    * damages the surface once per frame callback after the first present, so the compositor samples the
+    * image the application keeps rendering to.
+    */
+   bool shared;
+   struct {
+      mtx_t lock; /* orders the commits of the refresh thread and of queue_present */
+      thrd_t thread;
+      bool running;
+      bool stop;
+      struct wl_event_queue *queue;
+      struct wl_surface *surface;
+   } refresh;
+
    struct {
       mtx_t lock; /* protects all members */
       uint64_t max_completed;
@@ -1820,12 +1834,44 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *surface,
 /* Catch-all. 3 images is a sound default for everything except MAILBOX. */
 #define WSI_WL_DEFAULT_NUM_IMAGES 3
 
+#define WSI_WL_SURFACE_TRANSFORMS                                   \
+   (VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR |                         \
+    VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |                        \
+    VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR |                       \
+    VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR |                       \
+    VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR |                \
+    VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR |      \
+    VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_180_BIT_KHR |     \
+    VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR)
+
+/* The buffer transform of a swapchain image with preTransform `t`: the image content is the presented content
+ * transformed by `t` (rotations clockwise), the compositor applies the inverse. wl_output_transform rotations are
+ * counter-clockwise and flip around the vertical axis before rotating.
+ */
+static enum wl_output_transform
+wsi_wl_buffer_transform(VkSurfaceTransformFlagBitsKHR t)
+{
+   switch (t) {
+   case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: return WL_OUTPUT_TRANSFORM_270;
+   case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: return WL_OUTPUT_TRANSFORM_180;
+   case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: return WL_OUTPUT_TRANSFORM_90;
+   case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR: return WL_OUTPUT_TRANSFORM_FLIPPED;
+   case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR: return WL_OUTPUT_TRANSFORM_FLIPPED_270;
+   case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_180_BIT_KHR: return WL_OUTPUT_TRANSFORM_FLIPPED_180;
+   case VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR: return WL_OUTPUT_TRANSFORM_FLIPPED_90;
+   default: return WL_OUTPUT_TRANSFORM_NORMAL;
+   }
+}
+
 static uint32_t
 wsi_wl_surface_get_min_image_count(struct wsi_wl_display *display,
                                    const VkSurfacePresentModeKHR *present_mode)
 {
    if (present_mode) {
-      return present_mode->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ?
+      if (wsi_present_mode_is_shared(present_mode->presentMode))
+         return 1;
+      return present_mode->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
+             present_mode->presentMode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR ?
              WSI_WL_BUMPED_NUM_IMAGES : WSI_WL_DEFAULT_NUM_IMAGES;
    }
 
@@ -1877,8 +1923,9 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
    if (!wsi_wl_surface->display)
       wsi_wl_display_finish(&temp_display);
 
-   /* There is no real maximum */
-   caps->surfaceCapabilities.maxImageCount = 0;
+   /* There is no real maximum, except the single image of a shared present mode. */
+   caps->surfaceCapabilities.maxImageCount =
+      present_mode && wsi_present_mode_is_shared(present_mode->presentMode) ? 1 : 0;
 
    caps->surfaceCapabilities.currentExtent = (VkExtent2D) { UINT32_MAX, UINT32_MAX };
    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
@@ -1887,7 +1934,10 @@ wsi_wl_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
       wsi_device->maxImageDimension2D,
    };
 
-   caps->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   /* Pre-transformed buffers through wl_surface.set_buffer_transform (wl_surface version 2). */
+   caps->surfaceCapabilities.supportedTransforms =
+      wl_proxy_get_version((struct wl_proxy *)surface->surface) >= WL_SURFACE_SET_BUFFER_TRANSFORM_SINCE_VERSION ?
+      WSI_WL_SURFACE_TRANSFORMS : VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.maxImageArrayLayers = 1;
 
@@ -1948,7 +1998,7 @@ wsi_wl_surface_check_presentation(VkIcdSurfaceBase *icd_surface,
    return VK_SUCCESS;
 }
 
-#define WSI_WL_MAX_PRESENT_MODES 3
+#define WSI_WL_MAX_PRESENT_MODES 6
 
 static VkResult
 wsi_wl_surface_get_present_modes(VkIcdSurfaceBase *icd_surface,
@@ -1971,9 +2021,18 @@ wsi_wl_surface_get_present_modes(VkIcdSurfaceBase *icd_surface,
    /* The following two modes are always supported */
    present_modes[present_modes_count++] = VK_PRESENT_MODE_MAILBOX_KHR;
    present_modes[present_modes_count++] = VK_PRESENT_MODE_FIFO_KHR;
+   /* Content updates without a FIFO barrier are applied in order once their buffers are ready, and a repaint
+    * shows the latest applied one: the FIFO_LATEST_READY queue (presented as MAILBOX is; a transition from
+    * FIFO waits for the pending barrier, next_present_force_wait_barrier).
+    */
+   present_modes[present_modes_count++] = VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
 
    if (display.tearing_control_manager)
       present_modes[present_modes_count++] = VK_PRESENT_MODE_IMMEDIATE_KHR;
+
+   /* One image, attached by every present; continuous refresh damages it once per frame callback. */
+   present_modes[present_modes_count++] = VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR;
+   present_modes[present_modes_count++] = VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR;
 
    assert(present_modes_count <= ARRAY_SIZE(present_modes));
    wsi_wl_display_finish(&display);
@@ -2029,51 +2088,52 @@ wsi_wl_surface_get_capabilities2(VkIcdSurfaceBase *surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* All present modes are compatible with each other. */
+         /* The non-shared present modes are compatible with each other, a shared one only with itself. */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
 
+         if (!present_mode) {
+            wsi_common_vk_warn_once("Use of VkSurfacePresentModeCompatibilityKHR "
+                                    "without a VkSurfacePresentModeKHR set. This is an "
+                                    "application bug.\n");
+         }
+
+         VkPresentModeKHR present_modes[WSI_WL_MAX_PRESENT_MODES];
+         uint32_t present_mode_count = ARRAY_SIZE(present_modes);
+         result = wsi_wl_surface_get_present_modes(surface, wsi_device,
+                                                   &present_mode_count,
+                                                   present_modes);
+         if (result != VK_SUCCESS)
+            return result;
+
+         bool shared = present_mode && wsi_present_mode_is_shared(present_mode->presentMode);
+         VkPresentModeKHR compatible[WSI_WL_MAX_PRESENT_MODES];
+         uint32_t compatible_count = 0;
+         if (present_mode)
+            compatible[compatible_count++] = present_mode->presentMode;
+         for (uint32_t i = 0; i < present_mode_count && !shared; i++) {
+            if ((!present_mode || present_modes[i] != present_mode->presentMode) &&
+                !wsi_present_mode_is_shared(present_modes[i]))
+               compatible[compatible_count++] = present_modes[i];
+         }
+
          if (compat->pPresentModes) {
-            assert(present_mode);
-
-            VkPresentModeKHR present_modes[WSI_WL_MAX_PRESENT_MODES];
-            uint32_t present_mode_count = ARRAY_SIZE(present_modes);
-
-            result = wsi_wl_surface_get_present_modes(surface, wsi_device,
-                                                      &present_mode_count,
-                                                      present_modes);
-            if (result != VK_SUCCESS)
-               return result;
-
+            /* Must always return queried present mode even when truncating. */
             VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, modes,
                   compat->pPresentModes, &compat->presentModeCount);
-            /* Must always return queried present mode even when truncating. */
-            vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
-               *mode = present_mode->presentMode;
-            }
-
-            for (uint32_t i = 0; i < present_mode_count; i++) {
-               if (present_modes[i] != present_mode->presentMode) {
-                  vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
-                     *mode = present_modes[i];
-                  }
+            for (uint32_t i = 0; i < compatible_count; i++) {
+               vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
+                  *mode = compatible[i];
                }
             }
          } else {
-            if (!present_mode) {
-               wsi_common_vk_warn_once("Use of VkSurfacePresentModeCompatibilityKHR "
-                                       "without a VkSurfacePresentModeKHR set. This is an "
-                                       "application bug.\n");
-            }
-
-            uint32_t present_mode_count = 0;
-            result = wsi_wl_surface_get_present_modes(surface, wsi_device,
-                                                      &present_mode_count,
-                                                      NULL);
-            if (result != VK_SUCCESS)
-               return result;
-
-            compat->presentModeCount = present_mode_count;
+            compat->presentModeCount = compatible_count;
          }
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR: {
+         VkSharedPresentSurfaceCapabilitiesKHR *shared = (void *)ext;
+         shared->sharedPresentSupportedUsageFlags = caps->surfaceCapabilities.supportedUsageFlags;
          break;
       }
 
@@ -2943,6 +3003,12 @@ wsi_wl_swapchain_acquire_next_image_explicit(struct wsi_swapchain *wsi_chain,
    if (chain->retired)
       return VK_ERROR_OUT_OF_DATE_KHR;
 
+   /* The shared image stays acquired from its first acquisition on. */
+   if (chain->shared) {
+      *image_index = 0;
+      return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+   }
+
    STACK_ARRAY(struct wsi_image*, images, wsi_chain->image_count);
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       images[i] = &chain->images[i].base;
@@ -2983,6 +3049,12 @@ wsi_wl_swapchain_acquire_next_image_implicit(struct wsi_swapchain *wsi_chain,
    /* See comments in queue_present() */
    if (chain->retired)
       return VK_ERROR_OUT_OF_DATE_KHR;
+
+   /* The shared image stays acquired from its first acquisition on. */
+   if (chain->shared) {
+      *image_index = 0;
+      return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+   }
 
    struct wsi_wl_surface *wsi_wl_surface = chain->wsi_wl_surface;
    timespec_from_nsec(&rel_timeout, info->timeout);
@@ -3269,6 +3341,77 @@ set_timestamp(struct wsi_wl_swapchain *chain,
    return true;
 }
 
+static void
+refresh_frame_handle_done(void *data, struct wl_callback *callback, uint32_t time)
+{
+   bool *done = data;
+   *done = true;
+   wl_callback_destroy(callback);
+}
+
+static const struct wl_callback_listener refresh_frame_listener = {
+   refresh_frame_handle_done,
+};
+
+/* SHARED_CONTINUOUS_REFRESH: re-attach and damage the shared image once per frame callback, so the compositor
+ * takes its current content with every repaint (a damage-only commit keeps the compositor's import of the
+ * previous attach). Shared swapchains use implicit sync, so these commits need no sync points.
+ */
+static int
+wsi_wl_swapchain_refresh_thread(void *data)
+{
+   struct wsi_wl_swapchain *chain = data;
+   struct wl_display *wl_display = chain->wsi_wl_surface->display->wl_display;
+   bool damage_buffer = wl_surface_get_version(chain->refresh.surface) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION;
+
+   while (!p_atomic_read(&chain->refresh.stop)) {
+      bool done = false;
+
+      mtx_lock(&chain->refresh.lock);
+      struct wl_callback *frame = wl_surface_frame(chain->refresh.surface);
+      wl_callback_add_listener(frame, &refresh_frame_listener, &done);
+      wl_surface_attach(chain->refresh.surface, chain->images[0].wayland_buffer.buffer, 0, 0);
+      if (damage_buffer)
+         wl_surface_damage_buffer(chain->refresh.surface, 0, 0, INT32_MAX, INT32_MAX);
+      else
+         wl_surface_damage(chain->refresh.surface, 0, 0, INT32_MAX, INT32_MAX);
+      wl_surface_commit(chain->refresh.surface);
+      wl_display_flush(wl_display);
+      mtx_unlock(&chain->refresh.lock);
+
+      while (!done) {
+         if (p_atomic_read(&chain->refresh.stop)) {
+            wl_callback_destroy(frame);
+            return 0;
+         }
+         struct timespec timeout = { 0, 100 * 1000 * 1000 };
+         if (wl_display_dispatch_queue_timeout(wl_display, chain->refresh.queue, &timeout) < 0)
+            return 0;
+      }
+   }
+   return 0;
+}
+
+static void
+wsi_wl_swapchain_refresh_stop(struct wsi_wl_swapchain *chain)
+{
+   if (!chain->refresh.running)
+      return;
+   p_atomic_set(&chain->refresh.stop, true);
+   thrd_join(chain->refresh.thread, NULL);
+   chain->refresh.running = false;
+}
+
+static VkResult
+wsi_wl_swapchain_get_status(struct wsi_swapchain *wsi_chain)
+{
+   struct wsi_wl_swapchain *chain = (struct wsi_wl_swapchain *)wsi_chain;
+
+   if (chain->retired)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+}
+
 static VkResult
 wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
                                uint32_t image_index,
@@ -3324,6 +3467,9 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
       queue_dispatched = true;
    }
+
+   if (chain->shared)
+      mtx_lock(&chain->refresh.lock);
 
    if (chain->base.image_info.explicit_sync) {
       struct wsi_wl_image *image = &chain->images[image_index];
@@ -3411,7 +3557,7 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
       mtx_unlock(&chain->present_ids.lock);
    }
 
-   chain->images[image_index].busy = true;
+   chain->images[image_index].busy = !chain->shared;
 
    if (mode_fifo && !chain->fifo) {
       /* If we don't have FIFO protocol, we must fall back to legacy mechanism for throttling. */
@@ -3498,6 +3644,16 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    }
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
+
+   if (chain->shared) {
+      mtx_unlock(&chain->refresh.lock);
+      /* Continuous refresh starts with the first presentation. */
+      if (chain->base.present_mode == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR && !chain->refresh.running) {
+         if (thrd_create(&chain->refresh.thread, wsi_wl_swapchain_refresh_thread, chain) != thrd_success)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         chain->refresh.running = true;
+      }
+   }
 
    if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
       wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,
@@ -3721,6 +3877,13 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
    if (chain->fifo)
       wp_fifo_v1_destroy(chain->fifo);
 
+   if (chain->shared) {
+      wsi_wl_swapchain_refresh_stop(chain);
+      wl_proxy_wrapper_destroy(chain->refresh.surface);
+      wl_event_queue_destroy(chain->refresh.queue);
+      mtx_destroy(&chain->refresh.lock);
+   }
+
    if (chain->commit_timer)
       wp_commit_timer_v1_destroy(chain->commit_timer);
 
@@ -3765,6 +3928,8 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
        * concurrently with this function. Next call to acquire or present will immediately
        * return OUT_OF_DATE. */
       old_chain->retired = true;
+      if (old_chain->shared)
+         wsi_wl_swapchain_refresh_stop(old_chain);
    }
 
    /* We need to allocate the chain handle early, since display initialization code relies on it.
@@ -3874,7 +4039,9 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       drm_image_params = (struct wsi_drm_image_params) {
          .base.image_type = WSI_IMAGE_TYPE_DRM,
          .same_gpu = wsi_wl_surface->display->same_gpu,
-         .explicit_sync = wsi_wl_use_explicit_sync(wsi_wl_surface->display, wsi_device),
+         /* The refresh commits of a shared image re-attach it without new sync points. */
+         .explicit_sync = wsi_wl_use_explicit_sync(wsi_wl_surface->display, wsi_device) &&
+                          !wsi_present_mode_is_shared(present_mode),
       };
       /* Use explicit DRM format modifiers when both the server and the driver
        * support them.
@@ -3921,6 +4088,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.queue_present = wsi_wl_swapchain_queue_present;
    chain->base.release_images = wsi_wl_swapchain_release_images;
    chain->base.set_present_mode = wsi_wl_swapchain_set_present_mode;
+   chain->base.get_status = wsi_wl_swapchain_get_status;
    chain->base.set_timing_request = wsi_wl_swapchain_set_timing_request;
    chain->base.poll_timing_request = wsi_wl_swapchain_poll_timing_request;
 
@@ -3935,6 +4103,13 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.wait_for_present = wsi_wl_swapchain_wait_for_present;
    chain->base.wait_for_present2 = wsi_wl_swapchain_wait_for_present2;
    chain->base.present_mode = present_mode;
+   chain->shared = wsi_present_mode_is_shared(present_mode);
+   if (chain->shared) {
+      mtx_init(&chain->refresh.lock, mtx_plain);
+      chain->refresh.queue = wl_display_create_queue(wsi_wl_surface->display->wl_display);
+      chain->refresh.surface = wl_proxy_create_wrapper(wsi_wl_surface->base.surface);
+      wl_proxy_set_queue((struct wl_proxy *)chain->refresh.surface, chain->refresh.queue);
+   }
    chain->base.image_count = num_images;
    chain->base.set_hdr_metadata = wsi_wl_swapchain_set_hdr_metadata;
    chain->extent = pCreateInfo->imageExtent;
@@ -4009,13 +4184,20 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                                                                   chain->wsi_wl_surface->wayland_surface.wrapper);
    }
 
+   /* Double-buffered: applies with the first image this swapchain commits. */
+   if (wl_surface_get_version(chain->wsi_wl_surface->wayland_surface.wrapper) >=
+       WL_SURFACE_SET_BUFFER_TRANSFORM_SINCE_VERSION) {
+      wl_surface_set_buffer_transform(chain->wsi_wl_surface->wayland_surface.wrapper,
+                                      wsi_wl_buffer_transform(pCreateInfo->preTransform));
+   }
+
    if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
       result = wsi_wl_swapchain_update_tearing_hint(chain);
       if (result != VK_SUCCESS)
          goto fail_free_wl_chain;
    }
 
-   if (wsi_wl_use_explicit_sync(dpy, wsi_device)) {
+   if (chain->base.image_info.explicit_sync) {
       chain->wl_syncobj_surface =
          wp_linux_drm_syncobj_manager_v1_get_surface(dpy->wl_syncobj,
                                                      chain->wsi_wl_surface->wayland_surface.wrapper);

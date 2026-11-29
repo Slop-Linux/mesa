@@ -502,6 +502,11 @@ static const VkPresentModeKHR present_modes[] = {
    VK_PRESENT_MODE_MAILBOX_KHR,
    VK_PRESENT_MODE_FIFO_KHR,
    VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+   /* Presented as MAILBOX: the latest image whose fence signalled replaces the queued one at the next MSC. */
+   VK_PRESENT_MODE_FIFO_LATEST_READY_KHR,
+   /* One pixmap, presented by every vkQueuePresentKHR; in continuous refresh re-presented every MSC. */
+   VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR,
+   VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR,
 };
 
 static xcb_screen_t *
@@ -814,8 +819,9 @@ x11_surface_get_capabilities(VkIcdSurfaceBase *icd_surface,
 
    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
 
-   /* There is no real maximum */
-   caps->surfaceCapabilities.maxImageCount = 0;
+   /* There is no real maximum, except the single image of a shared present mode. */
+   caps->surfaceCapabilities.maxImageCount =
+      present_mode && wsi_present_mode_is_shared(present_mode->presentMode) ? 1 : 0;
 
    caps->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -878,31 +884,41 @@ x11_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* All present modes are compatible with each other. */
+         /* The non-shared present modes are compatible with each other, a shared one only with itself. */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
-         if (compat->pPresentModes) {
-            assert(present_mode);
-            VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, modes, compat->pPresentModes, &compat->presentModeCount);
-            /* Must always return queried present mode even when truncating. */
-            vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
-               *mode = present_mode->presentMode;
-            }
+         if (!present_mode)
+            wsi_common_vk_warn_once("Use of VkSurfacePresentModeCompatibilityKHR "
+                                    "without a VkSurfacePresentModeKHR set. This is an "
+                                    "application bug.\n");
 
-            for (uint32_t i = 0; i < ARRAY_SIZE(present_modes); i++) {
-               if (present_modes[i] != present_mode->presentMode) {
-                  vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
-                     *mode = present_modes[i];
-                  }
+         bool shared = present_mode && wsi_present_mode_is_shared(present_mode->presentMode);
+         VkPresentModeKHR compatible[ARRAY_SIZE(present_modes)];
+         uint32_t compatible_count = 0;
+         if (present_mode)
+            compatible[compatible_count++] = present_mode->presentMode;
+         for (uint32_t i = 0; i < ARRAY_SIZE(present_modes) && !shared; i++) {
+            if ((!present_mode || present_modes[i] != present_mode->presentMode) &&
+                !wsi_present_mode_is_shared(present_modes[i]))
+               compatible[compatible_count++] = present_modes[i];
+         }
+
+         if (compat->pPresentModes) {
+            /* Must always return queried present mode even when truncating. */
+            VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, modes, compat->pPresentModes, &compat->presentModeCount);
+            for (uint32_t i = 0; i < compatible_count; i++) {
+               vk_outarray_append_typed(VkPresentModeKHR, &modes, mode) {
+                  *mode = compatible[i];
                }
             }
          } else {
-            if (!present_mode)
-               wsi_common_vk_warn_once("Use of VkSurfacePresentModeCompatibilityKHR "
-                                       "without a VkSurfacePresentModeKHR set. This is an "
-                                       "application bug.\n");
-
-            compat->presentModeCount = ARRAY_SIZE(present_modes);
+            compat->presentModeCount = compatible_count;
          }
+         break;
+      }
+
+      case VK_STRUCTURE_TYPE_SHARED_PRESENT_SURFACE_CAPABILITIES_KHR: {
+         VkSharedPresentSurfaceCapabilitiesKHR *shared = (void *)ext;
+         shared->sharedPresentSupportedUsageFlags = caps->surfaceCapabilities.supportedUsageFlags;
          break;
       }
 
@@ -1261,6 +1277,11 @@ struct x11_swapchain {
    uint64_t                                     next_present_ust_lower_bound;
    uint32_t                                     stamp;
    uint32_t                                     sent_image_count;
+   /* Shared present mode: image 0 stays acquired and is presented any number of times. */
+   bool                                         shared;
+   bool                                         refresh_started;
+   /* A presentation of the shared image is queued and not yet sent (its parameters are in use). */
+   bool                                         shared_pending;
 
    struct x11_present_timing_entry              present_timing_window[X11_SWAPCHAIN_REFRESH_RATE_WINDOW_SIZE];
    uint32_t                                     present_timing_window_index;
@@ -1641,6 +1662,9 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
       xcb_present_idle_notify_event_t *idle = (void *) event;
 
       assert(!chain->base.image_info.explicit_sync);
+      /* The shared image never returns to the acquire queue. */
+      if (chain->shared)
+         break;
       for (unsigned i = 0; i < chain->base.image_count; i++) {
          if (chain->images[i].pixmap == idle->pixmap) {
             chain->sent_image_count--;
@@ -1762,7 +1786,8 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    if (present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
-       (present_mode == VK_PRESENT_MODE_MAILBOX_KHR &&
+       ((present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+         present_mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) &&
         wsi_conn->is_xwayland) ||
        present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)
       options |= XCB_PRESENT_OPTION_ASYNC;
@@ -1777,7 +1802,7 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
 
    xshmfence_reset(image->shm_fence);
 
-   if (!chain->base.image_info.explicit_sync) {
+   if (!chain->base.image_info.explicit_sync && !chain->shared) {
       ++chain->sent_image_count;
       assert(chain->sent_image_count <= chain->base.image_count);
    }
@@ -1990,6 +2015,9 @@ x11_needs_wait_for_fences(const struct wsi_device *wsi_device,
 
    switch (present_mode) {
       case VK_PRESENT_MODE_MAILBOX_KHR:
+      case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR:
+      case VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR:
+      case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR:
          return true;
       case VK_PRESENT_MODE_IMMEDIATE_KHR:
          return wsi_conn->is_xwayland;
@@ -2061,7 +2089,8 @@ x11_requires_mailbox_image_count(const struct wsi_device *device,
     *   and potentially disastrous for latency unless KHR_present_wait is used.
     */
    return x11_needs_wait_for_fences(device, wsi_conn, present_mode) ||
-          present_mode == VK_PRESENT_MODE_MAILBOX_KHR;
+          present_mode == VK_PRESENT_MODE_MAILBOX_KHR ||
+          present_mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR;
 }
 
 /**
@@ -2162,6 +2191,12 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
    if (result < 0)
       return result;
 
+   /* The shared image stays acquired from its first acquisition on. */
+   if (chain->shared) {
+      *image_index = 0;
+      return result;
+   }
+
    if (chain->base.image_info.explicit_sync) {
       result = x11_wait_for_explicit_sync_release_submission(chain, timeout,
                                                              image_index);
@@ -2200,6 +2235,12 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
    return result;
 }
 
+static VkResult
+x11_get_status(struct wsi_swapchain *wsi_chain)
+{
+   return x11_swapchain_read_status_atomic((struct x11_swapchain *)wsi_chain);
+}
+
 /**
  * Queue a new presentation of an image that was previously acquired by the
  * consumer.
@@ -2220,6 +2261,16 @@ x11_queue_present(struct wsi_swapchain *wsi_chain,
    VkResult status = x11_swapchain_read_status_atomic(chain);
    if (status < 0)
       return status;
+
+   /* The present parameters live in the shared image: wait until the queue thread has sent the previous
+    * presentation of it. */
+   if (chain->shared) {
+      mtx_lock(&chain->thread_state_lock);
+      while (chain->shared_pending && chain->status >= 0)
+         u_cnd_monotonic_wait(&chain->thread_state_cond, &chain->thread_state_lock);
+      chain->shared_pending = true;
+      mtx_unlock(&chain->thread_state_lock);
+   }
 
    if (chain->images[image_index].update_region != None &&
        damage && damage->pRectangles && damage->rectangleCount > 0 &&
@@ -2505,10 +2556,30 @@ x11_manage_present_queue(void *state)
 
    while (x11_swapchain_read_status_atomic(chain) >= 0) {
       uint32_t image_index = 0;
+      bool refresh = false;
       {
          MESA_TRACE_SCOPE("pull present queue");
-         result = wsi_queue_pull(&chain->present_queue, &image_index, INT64_MAX);
-         assert(result != VK_TIMEOUT);
+         /* SHARED_CONTINUOUS_REFRESH: once presented, the shared pixmap is presented again whenever no
+          * presentation is queued, one per MSC (the FIFO wait for COMPLETE below), so the window follows the
+          * content the application keeps rendering. */
+         result = wsi_queue_pull(&chain->present_queue, &image_index, chain->refresh_started ? 0 : INT64_MAX);
+         refresh = result == VK_TIMEOUT;
+         if (refresh) {
+            /* An application presentation being queued takes precedence. */
+            mtx_lock(&chain->thread_state_lock);
+            bool pending = chain->shared_pending;
+            if (!pending) {
+               chain->images[0].present_id = 0;
+               chain->images[0].update_area = 0;
+               chain->images[0].rectangle_count = 0;
+               memset(&chain->images[0].timing_request, 0, sizeof(chain->images[0].timing_request));
+            }
+            mtx_unlock(&chain->thread_state_lock);
+            if (pending)
+               continue;
+            image_index = 0;
+            result = VK_SUCCESS;
+         }
       }
 
       /* The status can change underneath us if the swapchain is destroyed
@@ -2563,8 +2634,16 @@ x11_manage_present_queue(void *state)
          break;
       }
 
+      if (present_mode == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)
+         chain->refresh_started = true;
+      if (chain->shared && !refresh) {
+         chain->shared_pending = false;
+         u_cnd_monotonic_broadcast(&chain->thread_state_cond);
+      }
+
       if (present_mode == VK_PRESENT_MODE_FIFO_KHR ||
-          present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+          present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ||
+          wsi_present_mode_is_shared(present_mode)) {
          MESA_TRACE_SCOPE("wait present");
 
          while (chain->status >= 0 && chain->images[image_index].present_queued_count != 0) {
@@ -3072,6 +3151,9 @@ x11_get_min_image_count_for_present_mode(struct wsi_device *wsi_device,
                                          struct wsi_x11_connection *wsi_conn,
                                          VkPresentModeKHR present_mode)
 {
+   if (wsi_present_mode_is_shared(present_mode))
+      return 1;
+
    uint32_t min_image_count = x11_get_min_image_count(wsi_device, wsi_conn->is_xwayland);
    if (x11_requires_mailbox_image_count(wsi_device, wsi_conn, present_mode))
       return MAX2(min_image_count, X11_SWAPCHAIN_MAILBOX_IMAGES);
@@ -3214,6 +3296,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          .same_gpu = wsi_x11_check_dri3_compatible(wsi_device, conn),
          .explicit_sync =
 #ifdef HAVE_DRI3_EXPLICIT_SYNC
+            /* Continuous refresh re-presents the shared pixmap without new sync points. */
+            !wsi_present_mode_is_shared(present_mode) &&
             wsi_conn->has_dri3_explicit_sync &&
             (present_caps & XCB_PRESENT_CAPABILITY_SYNCOBJ) &&
             wsi_device_supports_explicit_sync(wsi_device),
@@ -3250,6 +3334,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.get_wsi_image = x11_get_wsi_image;
    chain->base.acquire_next_image = x11_acquire_next_image;
    chain->base.queue_present = x11_queue_present;
+   chain->base.get_status = x11_get_status;
    chain->base.wait_for_present = x11_wait_for_present;
    chain->base.wait_for_present2 = x11_wait_for_present;
    chain->base.release_images = x11_release_images;
@@ -3257,6 +3342,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->base.set_timing_request = x11_set_timing_request;
    chain->base.poll_early_refresh = x11_poll_early_refresh;
    chain->base.present_mode = present_mode;
+   chain->shared = wsi_present_mode_is_shared(present_mode);
    chain->base.image_count = num_images;
 
    /* This is what Xserver is using. We cannot really query it, but we rely on it working. */

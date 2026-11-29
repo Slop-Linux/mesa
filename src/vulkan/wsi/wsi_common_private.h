@@ -220,6 +220,13 @@ struct wsi_image_timing_request {
    VkPresentStageFlagsEXT      feedback;
 };
 
+static inline bool
+wsi_present_mode_is_shared(VkPresentModeKHR mode)
+{
+   return mode == VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR ||
+          mode == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR;
+}
+
 struct wsi_swapchain {
    struct vk_object_base base;
 
@@ -322,6 +329,8 @@ struct wsi_swapchain {
                               const uint32_t *indices);
    void (*set_present_mode)(struct wsi_swapchain *swap_chain,
                             VkPresentModeKHR mode);
+   /* VK_KHR_shared_presentable_image: vkGetSwapchainStatusKHR of a swapchain with a shared present mode. */
+   VkResult (*get_status)(struct wsi_swapchain *swap_chain);
    void (*set_hdr_metadata)(struct wsi_swapchain *swap_chain,
                             const VkHdrMetadataEXT* pMetadata);
    void (*set_timing_request)(struct wsi_swapchain *swap_chain,

@@ -3736,3 +3736,12 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
          swapchain->set_hdr_metadata(swapchain, pMetadata);
    }
 }
+
+/* VK_KHR_shared_presentable_image */
+VKAPI_ATTR VkResult VKAPI_CALL
+wsi_GetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR _swapchain)
+{
+   VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
+
+   return swapchain->get_status(swapchain);
+}
