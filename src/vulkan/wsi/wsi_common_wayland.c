@@ -188,6 +188,11 @@ struct wsi_wl_surface {
    struct vk_instance *instance;
 };
 
+struct wsi_wl_discarded_timing {
+   uint64_t serial;
+   struct wsi_image *img;
+};
+
 struct wsi_wl_swapchain {
    struct wsi_swapchain base;
 
@@ -231,6 +236,9 @@ struct wsi_wl_swapchain {
    struct {
       mtx_t lock; /* protects all members */
       uint64_t max_completed;
+      /* Timing requests of discarded presentations: completed with the time of the presentation that superseded
+       * them (struct wsi_wl_discarded_timing). */
+      struct util_dynarray discarded_timings;
       uint64_t max_forward_progress_present_id;
       uint64_t max_present_id;
       uint64_t prev_max_present_id;
@@ -3127,6 +3135,15 @@ presentation_handle_presented(void *data,
    /* Convert whatever Wayland provides to swapchain time domain. */
    presentation_time = wsi_wl_convert_wayland_to_swapchain_time(chain, presentation_time, false);
 
+   /* Presentations discarded before this one were superseded by it. */
+   mtx_lock(&chain->present_ids.lock);
+   struct util_dynarray superseded = chain->present_ids.discarded_timings;
+   util_dynarray_init(&chain->present_ids.discarded_timings, NULL);
+   mtx_unlock(&chain->present_ids.lock);
+   util_dynarray_foreach(&superseded, struct wsi_wl_discarded_timing, d)
+      wsi_swapchain_present_timing_notify_completion(&chain->base, d->serial, presentation_time, d->img);
+   util_dynarray_fini(&superseded);
+
    /* Notify this before present wait to reduce latency of presentation timing requests
     * if the application is driving its queries based off present waits. */
    if (id->timing_serial)
@@ -3161,16 +3178,14 @@ presentation_handle_discarded(void *data)
    struct wsi_wl_present_id *id = data;
    struct wsi_wl_swapchain *chain = id->chain;
 
-   /* From Vulkan spec:
-    * "Timing information for some present stages may have a time value of 0,
-    * indicating that results for that present stage are not available."
-    * Worst case we can simply take a timestamp of clock_id and pretend, but
-    * applications may start to latch onto that timestamp as ground truth, which
-    * is obviously not correct. */
-   if (id->timing_serial)
-      wsi_swapchain_present_timing_notify_completion(&chain->base, id->timing_serial, 0, id->img);
-
    mtx_lock(&chain->present_ids.lock);
+   /* A discarded content update was replaced by a later one before it reached the screen: its timing completes
+    * with the time the superseding presentation is displayed (as an X11 SKIP completion carries the UST of the
+    * presentation that replaced it), not with 0. */
+   if (id->timing_serial) {
+      util_dynarray_append_typed(&chain->present_ids.discarded_timings, struct wsi_wl_discarded_timing,
+                                 ((struct wsi_wl_discarded_timing) { id->timing_serial, id->img }));
+   }
    if (!chain->present_ids.valid_refresh_nsec) {
       /* We've started occluded, so make up some safe values to throttle us */
       chain->present_ids.displayed_time = os_time_get_nano();
@@ -3867,6 +3882,7 @@ wsi_wl_swapchain_chain_free(struct wsi_wl_swapchain *chain,
    if (chain->present_ids.surface)
       wl_proxy_wrapper_destroy(chain->present_ids.surface);
    u_cnd_monotonic_destroy(&chain->present_ids.list_advanced);
+   util_dynarray_fini(&chain->present_ids.discarded_timings);
    mtx_destroy(&chain->present_ids.lock);
 
    if (chain->present_ids.queue)
@@ -4141,6 +4157,7 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       goto fail_free_wl_chain;
    }
    mtx_init(&chain->present_ids.lock, mtx_plain);
+   util_dynarray_init(&chain->present_ids.discarded_timings, NULL);
 
    char *queue_name = vk_asprintf(pAllocator,
                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
