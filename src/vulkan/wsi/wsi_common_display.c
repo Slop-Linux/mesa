@@ -511,6 +511,7 @@ struct wsi_display_image {
    struct wsi_image_timing_request timing_request;
    struct wsi_display_fence        *fence;
    uint64_t                        minimum_ns;
+   VkPresentModeKHR                present_mode; /* of the vkQueuePresentKHR that queued it */
 };
 
 struct wsi_display_swapchain {
@@ -533,6 +534,11 @@ struct wsi_display_swapchain {
    struct wsi_image_timing_request timing_request;
    uint64_t                        last_presented_vblank;
    uint64_t                        last_presented_nsec;
+
+   /* VkSwapchainPresentScalingCreateInfoKHR; 0 when not given */
+   VkPresentScalingFlagsKHR        scaling;
+   VkPresentGravityFlagsKHR        gravity_x;
+   VkPresentGravityFlagsKHR        gravity_y;
 
    struct wsi_display_image        images[0];
 };
@@ -1305,6 +1311,17 @@ wsi_display_surface_get_support(VkIcdSurfaceBase *surface,
    return VK_SUCCESS;
 }
 
+/* Without asynchronous page flips every present takes effect at a vblank:
+ * FIFO queues, MAILBOX replaces a queued image that was not committed yet,
+ * FIFO_LATEST_READY commits the newest queued image that finished rendering
+ * (_wsi_display_queue_next).
+ */
+static const VkPresentModeKHR wsi_display_present_modes[] = {
+   VK_PRESENT_MODE_FIFO_KHR,
+   VK_PRESENT_MODE_FIFO_LATEST_READY_KHR,
+   VK_PRESENT_MODE_MAILBOX_KHR,
+};
+
 static VkResult
 wsi_display_surface_get_capabilities(VkIcdSurfaceBase *surface_base,
                                      struct wsi_device *wsi_device,
@@ -1316,11 +1333,27 @@ wsi_display_surface_get_capabilities(VkIcdSurfaceBase *surface_base,
    caps->surfaceCapabilities.currentExtent.width = mode->hdisplay;
    caps->surfaceCapabilities.currentExtent.height = mode->vdisplay;
 
+   /* The framebuffer size range of the KMS device: drmModeAddFB2 refuses
+    * buffers outside it (apple DRM: 32..16384 pixels a side).
+    */
+   struct wsi_display *wsi =
+      (struct wsi_display *) wsi_device->wsi[VK_ICD_WSI_PLATFORM_DISPLAY];
+   drmModeResPtr mode_res = drmModeGetResources(wsi->fd);
    caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
    caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
       wsi_device->maxImageDimension2D,
       wsi_device->maxImageDimension2D,
    };
+   if (mode_res) {
+      caps->surfaceCapabilities.minImageExtent = (VkExtent2D) {
+         MAX2(mode_res->min_width, 1), MAX2(mode_res->min_height, 1),
+      };
+      caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
+         MIN2(mode_res->max_width, wsi_device->maxImageDimension2D),
+         MIN2(mode_res->max_height, wsi_device->maxImageDimension2D),
+      };
+      drmModeFreeResources(mode_res);
+   }
 
    caps->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 
@@ -1390,27 +1423,54 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
-         /* Unsupported. */
+         /* The plane scaler: SRC is the image, CRTC_X/Y/W/H its place on the
+          * mode (drm_atomic_commit).  The apple DRM plane (DCP verify_surfaces
+          * FW 0x313394) takes 1/2..4 per axis, so stretched images are
+          * between a quarter and twice the mode a side.
+          */
+         VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *) icd_surface;
+         wsi_display_mode *mode = wsi_display_mode_from_handle(surface->displayMode);
          VkSurfacePresentScalingCapabilitiesKHR *scaling = (void *)ext;
-         scaling->supportedPresentScaling = 0;
-         scaling->supportedPresentGravityX = 0;
-         scaling->supportedPresentGravityY = 0;
-         scaling->minScaledImageExtent = caps->surfaceCapabilities.minImageExtent;
-         scaling->maxScaledImageExtent = caps->surfaceCapabilities.maxImageExtent;
+         const VkExtent2D min = caps->surfaceCapabilities.minImageExtent;
+         const VkExtent2D max = caps->surfaceCapabilities.maxImageExtent;
+         scaling->supportedPresentScaling = VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR |
+                                            VK_PRESENT_SCALING_ASPECT_RATIO_STRETCH_BIT_KHR |
+                                            VK_PRESENT_SCALING_STRETCH_BIT_KHR;
+         scaling->supportedPresentGravityX = VK_PRESENT_GRAVITY_MIN_BIT_KHR |
+                                             VK_PRESENT_GRAVITY_MAX_BIT_KHR |
+                                             VK_PRESENT_GRAVITY_CENTERED_BIT_KHR;
+         scaling->supportedPresentGravityY = scaling->supportedPresentGravityX;
+         scaling->minScaledImageExtent = (VkExtent2D) {
+            MAX2(min.width, DIV_ROUND_UP(mode->hdisplay, 4)),
+            MAX2(min.height, DIV_ROUND_UP(mode->vdisplay, 4)),
+         };
+         scaling->maxScaledImageExtent = (VkExtent2D) {
+            MIN2(max.width, 2 * mode->hdisplay),
+            MIN2(max.height, 2 * mode->vdisplay),
+         };
          break;
       }
 
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* We only support FIFO. */
+         /* All present modes of a display surface are vblank-synchronized
+          * page flips of the same images, so a swapchain switches freely
+          * between them.
+          */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
          if (compat->pPresentModes) {
-            if (compat->presentModeCount) {
-               assert(present_mode);
-               compat->pPresentModes[0] = present_mode->presentMode;
-               compat->presentModeCount = 1;
+            /* The queried mode first, so that a short array still holds it. */
+            assert(present_mode);
+            uint32_t n = 0;
+            if (n < compat->presentModeCount)
+               compat->pPresentModes[n++] = present_mode->presentMode;
+            for (unsigned i = 0; i < ARRAY_SIZE(wsi_display_present_modes); i++) {
+               if (n < compat->presentModeCount &&
+                   wsi_display_present_modes[i] != present_mode->presentMode)
+                  compat->pPresentModes[n++] = wsi_display_present_modes[i];
             }
+            compat->presentModeCount = n;
          } else {
-            compat->presentModeCount = 1;
+            compat->presentModeCount = ARRAY_SIZE(wsi_display_present_modes);
          }
          break;
       }
@@ -1641,8 +1701,10 @@ wsi_display_surface_get_present_modes(VkIcdSurfaceBase *surface,
    VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, conn,
                           present_modes, present_mode_count);
 
-   vk_outarray_append_typed(VkPresentModeKHR, &conn, present) {
-      *present = VK_PRESENT_MODE_FIFO_KHR;
+   for (unsigned i = 0; i < ARRAY_SIZE(wsi_display_present_modes); i++) {
+      vk_outarray_append_typed(VkPresentModeKHR, &conn, present) {
+         *present = wsi_display_present_modes[i];
+      }
    }
 
    return vk_outarray_status(&conn);
@@ -2014,6 +2076,35 @@ wsi_display_present_complete(struct wsi_display_swapchain *swapchain,
       }
       mtx_unlock(&swapchain->present_id_mutex);
    }
+}
+
+/* An image replaced before it reached the screen (MAILBOX, FIFO_LATEST_READY)
+ * is done: its present completes as a discarded one, the way Wayland reports a
+ * discarded wp_presentation_feedback.
+ */
+static void
+wsi_display_retire_image(struct wsi_display_swapchain *chain,
+                         struct wsi_display_image *image)
+{
+   if (image->timing_request.serial) {
+      wsi_swapchain_present_timing_notify_completion(
+            &chain->base, image->timing_request.serial, 0, &image->base);
+   }
+   image->state = WSI_IMAGE_IDLE;
+   wsi_display_present_complete(chain, image);
+}
+
+/* Whether the rendering of an image is done: no write fence left on its
+ * dma-buf (the implicit fence the present attached).
+ */
+static bool
+wsi_display_image_ready(struct wsi_display_image *image)
+{
+   struct pollfd pollfd = {
+      .fd = image->base.dma_buf_fd,
+      .events = POLLIN,
+   };
+   return poll(&pollfd, 1, 0) == 1;
 }
 
 static void
@@ -2951,13 +3042,28 @@ _wsi_display_convert_hdr_metadata(VkHdrMetadataEXT *pMetadata, uint8_t hdmi_eotf
    }
 }
 
+/* Position of a plane of size `size` on a mode axis of size `mode` */
+static int64_t
+wsi_display_gravity_offset(VkPresentGravityFlagsKHR gravity, int64_t mode, int64_t size)
+{
+   switch (gravity) {
+   case VK_PRESENT_GRAVITY_MAX_BIT_KHR:
+      return mode - size;
+   case VK_PRESENT_GRAVITY_CENTERED_BIT_KHR:
+      return (mode - size) / 2;
+   default:
+      return 0;
+   }
+}
+
 static int
-drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *image, bool test_only)
+drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *image, bool test_only,
+                  bool blocking)
 {
    const drmModeModeInfo *mode = &connector->current_drm_mode;
    int fd = connector->wsi->fd;
    drmModeAtomicReq *req;
-   uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+   uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT | (blocking ? 0 : DRM_MODE_ATOMIC_NONBLOCK);
    uint32_t crtc_id = connector->crtc_id;
    uint32_t plane_id = connector->plane_id;
    uint32_t blob_id;
@@ -3027,17 +3133,42 @@ drm_atomic_commit(wsi_display_connector *connector, struct wsi_display_image *im
       connector->color_outcome_serial = image->chain->color_outcome_serial;
    }
 
+   /* The whole image is the plane source; its place on the mode follows the
+    * swapchain's present scaling and gravity.  Without
+    * VkSwapchainPresentScalingCreateInfoKHR an image of the mode's size fills
+    * it and any other is shown one-to-one at the top left.  The plane
+    * clips what falls outside the mode.
+    */
+   const struct wsi_display_swapchain *chain = image->chain;
+   const VkExtent3D extent = chain->base.image_info.create.extent;
+   int64_t dst_w = extent.width, dst_h = extent.height;
+   if (chain->scaling == VK_PRESENT_SCALING_STRETCH_BIT_KHR ||
+       (!chain->scaling && dst_w == mode->hdisplay && dst_h == mode->vdisplay)) {
+      dst_w = mode->hdisplay;
+      dst_h = mode->vdisplay;
+   } else if (chain->scaling == VK_PRESENT_SCALING_ASPECT_RATIO_STRETCH_BIT_KHR) {
+      if (dst_w * mode->vdisplay <= dst_h * mode->hdisplay) {
+         dst_w = dst_w * mode->vdisplay / dst_h;
+         dst_h = mode->vdisplay;
+      } else {
+         dst_h = dst_h * mode->hdisplay / dst_w;
+         dst_w = mode->hdisplay;
+      }
+   }
+   const int64_t dst_x = wsi_display_gravity_offset(chain->gravity_x, mode->hdisplay, dst_w);
+   const int64_t dst_y = wsi_display_gravity_offset(chain->gravity_y, mode->vdisplay, dst_h);
+
    const uint32_t *prop = connector->plane_property;
    drmModeAtomicAddProperty(req, plane_id, prop[FB_ID], image->fb_id);
    drmModeAtomicAddProperty(req, plane_id, prop[CRTC_ID], crtc_id);
    drmModeAtomicAddProperty(req, plane_id, prop[SRC_X], 0);
    drmModeAtomicAddProperty(req, plane_id, prop[SRC_Y], 0);
-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_W], mode->hdisplay << 16);
-   drmModeAtomicAddProperty(req, plane_id, prop[SRC_H], mode->vdisplay << 16);
-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_X], 0);
-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_Y], 0);
-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_W], mode->hdisplay);
-   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_H], mode->vdisplay);
+   drmModeAtomicAddProperty(req, plane_id, prop[SRC_W], (uint64_t)extent.width << 16);
+   drmModeAtomicAddProperty(req, plane_id, prop[SRC_H], (uint64_t)extent.height << 16);
+   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_X], dst_x);
+   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_Y], dst_y);
+   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_W], dst_w);
+   drmModeAtomicAddProperty(req, plane_id, prop[CRTC_H], dst_h);
 
    if (test_only) {
       flags |= DRM_MODE_ATOMIC_TEST_ONLY;
@@ -3074,7 +3205,7 @@ _wsi_display_cleanup_state(struct wsi_display_swapchain *chain)
    if (chain->color_outcome_serial) {
       chain->color_outcome_serial = 0;
       chain->base.image_info.color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      drm_atomic_commit(connector, &chain->images[0], false);
+      drm_atomic_commit(connector, &chain->images[0], false, false);
    }
 }
 
@@ -3135,6 +3266,31 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
        */
       if (connector->flip_pending)
          return VK_SUCCESS;
+
+      /* FIFO_LATEST_READY: at this flip, the newest queued image that
+       * finished rendering replaces the ones queued before it.
+       */
+      if (image->state == WSI_IMAGE_QUEUED &&
+          image->present_mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR) {
+         struct wsi_display_image *latest = NULL;
+         for (uint32_t i = 0; i < chain->base.image_count; i++) {
+            struct wsi_display_image *tmp_image = &chain->images[i];
+            if (tmp_image->state == WSI_IMAGE_QUEUED &&
+                tmp_image->present_mode == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR &&
+                (!latest || tmp_image->flip_sequence > latest->flip_sequence) &&
+                wsi_display_image_ready(tmp_image))
+               latest = tmp_image;
+         }
+         if (latest) {
+            for (uint32_t i = 0; i < chain->base.image_count; i++) {
+               struct wsi_display_image *tmp_image = &chain->images[i];
+               if (tmp_image->state == WSI_IMAGE_QUEUED &&
+                   tmp_image->flip_sequence < latest->flip_sequence)
+                  wsi_display_retire_image(chain, tmp_image);
+            }
+            image = latest;
+         }
+      }
 
       if (image->fence) {
          image->fence->image = NULL;
@@ -3269,27 +3425,23 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
       if (!connector->active && !image->minimum_ns)
          image->minimum_ns = os_time_get_nano();
 
-      int ret = drm_atomic_commit(connector, image, false);
+      int ret = drm_atomic_commit(connector, image, false, false);
+
+      /* A commit that is not one of this wsi_display's page flips is still
+       * in flight on the CRTC: the DRM core rejects a second
+       * DRM_MODE_ATOMIC_NONBLOCK commit with -EBUSY.  It is the plane
+       * disable of drmModeRmFB on the image a destroyed swapchain left on
+       * screen, which the next swapchain's first present meets.  A blocking
+       * commit waits for it; its page flip event completes the image as
+       * usual.
+       */
+      if (ret == -EBUSY)
+         ret = drm_atomic_commit(connector, image, false, true);
+
       if (ret == 0) {
          image->state = WSI_IMAGE_FLIPPING;
          connector->active = true;
          connector->flip_pending = image;
-         return VK_SUCCESS;
-      }
-
-      if (ret == -EBUSY) {
-         /* A commit from outside this wsi_display is still in flight on the
-          * CRTC (the DRM core rejects a second DRM_MODE_ATOMIC_NONBLOCK
-          * commit).  Keep the image and commit it after the next vblank.
-          */
-         uint64_t frame_queued;
-         image->fence = wsi_display_fence_alloc(wsi, -1);
-         image->fence->connector = connector;
-         image->fence->image = image;
-         wsi_register_vblank_event(image->fence, chain->base.wsi,
-                                   wsi_display_connector_to_handle(connector),
-                                   0, connector->last_frame + 1, &frame_queued);
-         image->state = WSI_IMAGE_WAITING;
          return VK_SUCCESS;
       }
 
@@ -3313,6 +3465,13 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
       usleep(1000 * 1000);
       connector->active = false;
    }
+}
+
+static void
+wsi_display_set_present_mode(struct wsi_swapchain *drv_chain,
+                             VkPresentModeKHR mode)
+{
+   drv_chain->present_mode = mode;
 }
 
 static void
@@ -3385,6 +3544,16 @@ wsi_display_queue_present(struct wsi_swapchain *drv_chain,
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
    image->flip_sequence = ++chain->flip_sequence;
    image->state = WSI_IMAGE_QUEUED;
+   image->present_mode = chain->base.present_mode;
+
+   /* MAILBOX: the new image replaces the ones still waiting to be committed. */
+   if (image->present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+         struct wsi_display_image *tmp_image = &chain->images[i];
+         if (tmp_image != image && tmp_image->state == WSI_IMAGE_QUEUED)
+            wsi_display_retire_image(chain, tmp_image);
+      }
+   }
 
    result = _wsi_display_queue_next(drv_chain);
    if (result != VK_SUCCESS)
@@ -3549,6 +3718,7 @@ wsi_display_surface_create_swapchain(
    chain->base.release_images = wsi_display_release_images;
    chain->base.queue_present = wsi_display_queue_present;
    chain->base.set_timing_request = wsi_display_set_timing_request;
+   chain->base.set_present_mode = wsi_display_set_present_mode;
    chain->base.poll_early_refresh = wsi_display_poll_refresh_duration;
    chain->base.present_timing.time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
    chain->base.wait_for_present = wsi_display_wait_for_present;
@@ -3560,6 +3730,14 @@ wsi_display_surface_create_swapchain(
 
    chain->wsi = wsi;
    chain->status = VK_SUCCESS;
+
+   const VkSwapchainPresentScalingCreateInfoKHR *scaling =
+      vk_find_struct_const(create_info->pNext, SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR);
+   if (scaling) {
+      chain->scaling = scaling->scalingBehavior;
+      chain->gravity_x = scaling->presentGravityX;
+      chain->gravity_y = scaling->presentGravityY;
+   }
 
    chain->surface = surface;
 
@@ -3586,7 +3764,7 @@ wsi_display_surface_create_swapchain(
        * what the CTS expects to find for unsupported swapchains.
        */
       if (result == VK_SUCCESS) {
-         ret = drm_atomic_commit(display_mode->connector, &chain->images[image], true);
+         ret = drm_atomic_commit(display_mode->connector, &chain->images[image], true, false);
          if (ret != 0) {
             wsi_display_debug("Atomic commit check for %dx%d %s, failed: %s\n",
                create_info->imageExtent.width,
