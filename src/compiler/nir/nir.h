@@ -2239,7 +2239,7 @@ typedef struct nir_io_semantics {
    unsigned dual_source_blend_index : 1; /* used without nir_io_use_frag_result_dual_src_blend */
    unsigned fb_fetch_output : 1;  /* for GL_KHR_blend_equation_advanced */
    unsigned fb_fetch_output_coherent : 1;
-   unsigned gs_streams : 8;       /* xxyyzzww: 2-bit stream index for each component */
+   unsigned padding0 : 8;
    unsigned medium_precision : 1; /* GLSL mediump qualifier */
    unsigned per_view : 1;
    unsigned high_16bits : 1; /* whether accessing low or high half of the slot */
@@ -2261,7 +2261,8 @@ typedef struct nir_io_semantics {
    /* Start of the second uint. */
    unsigned no_signed_zero : 1; /* whether it matters if the input/output is -0.0 or +0.0. */
    unsigned clamp : 1; /* whether the IO component should be clamped when GL_CLAMP_VERTEX_COLOR is enabled */
-   unsigned padding : 30;
+   unsigned gs_streams : 16;      /* xxxxyyyyzzzzwwww: 4-bit stream index for each component */
+   unsigned padding : 14;
 } nir_io_semantics;
 
 /* Transform feedback info for 4 outputs. */

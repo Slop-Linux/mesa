@@ -430,8 +430,8 @@ typedef struct shader_info {
          /** Whether or not this shader uses EndPrimitive */
          bool uses_end_primitive:1;
 
-         /** The streams used in this shaders (max. 4) */
-         uint8_t active_stream_mask:4;
+         /** The streams used in this shaders (max. NIR_MAX_XFB_STREAMS) */
+         uint16_t active_stream_mask;
       } gs;
 
       struct {

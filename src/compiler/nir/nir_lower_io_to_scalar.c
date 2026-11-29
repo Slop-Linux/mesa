@@ -36,7 +36,7 @@ set_io_semantics(nir_intrinsic_instr *scalar_intr,
                  nir_intrinsic_instr *vec_intr, unsigned component)
 {
    nir_io_semantics sem = nir_intrinsic_io_semantics(vec_intr);
-   sem.gs_streams = (sem.gs_streams >> (component * 2)) & 0x3;
+   sem.gs_streams = (sem.gs_streams >> (component * 4)) & 0xf;
    nir_intrinsic_set_io_semantics(scalar_intr, sem);
 }
 

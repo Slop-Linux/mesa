@@ -357,7 +357,7 @@ nir_gather_xfb_info_from_intrinsics(nir_shader *nir)
                out.offset = (uint32_t)xfb.out[index].offset * 4;
                util_dynarray_append(&array, out);
 
-               uint8_t stream = (sem.gs_streams >> (i * 2)) & 0x3;
+               uint8_t stream = (sem.gs_streams >> (i * 4)) & 0xf;
                buffer_to_stream[out.buffer] = stream;
                buffer_mask |= BITFIELD_BIT(out.buffer);
                stream_mask |= BITFIELD_BIT(stream);

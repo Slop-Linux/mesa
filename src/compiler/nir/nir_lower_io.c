@@ -609,12 +609,13 @@ emit_store(struct lower_io_state *state, nir_def *data,
    unsigned gs_streams = 0;
    if (state->builder.shader->info.stage == MESA_SHADER_GEOMETRY) {
       if (var->data.stream & NIR_STREAM_PACKED) {
-         gs_streams = var->data.stream & ~NIR_STREAM_PACKED;
+         for (unsigned i = 0; i < 4; ++i)
+            gs_streams |= ((var->data.stream >> (2 * i)) & 0x3) << (4 * i);
       } else {
-         assert(var->data.stream < 4);
+         assert(var->data.stream < NIR_MAX_XFB_STREAMS);
          gs_streams = 0;
          for (unsigned i = 0; i < num_components; ++i)
-            gs_streams |= var->data.stream << (2 * i);
+            gs_streams |= var->data.stream << (4 * i);
       }
    }
 

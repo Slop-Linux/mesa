@@ -290,7 +290,7 @@ vectorize_store(nir_intrinsic_instr *chan[8], unsigned start, unsigned count,
    /* Update gs_streams. */
    unsigned gs_streams = 0;
    for (unsigned i = start; i < start + count; i++) {
-      gs_streams |= (nir_intrinsic_io_semantics(chan[i]).gs_streams & 0x3) << ((i - start) * 2);
+      gs_streams |= (nir_intrinsic_io_semantics(chan[i]).gs_streams & 0xf) << ((i - start) * 4);
    }
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(last);
@@ -406,8 +406,8 @@ vectorize_slot(nir_intrinsic_instr *chan[8], unsigned mask, bool allow_holes)
                }
 
                /* The GS stream must be the same for both halves. */
-               if ((nir_intrinsic_io_semantics(chan[i]).gs_streams & 0x3) !=
-                   (nir_intrinsic_io_semantics(chan[4 + i]).gs_streams & 0x3))
+               if ((nir_intrinsic_io_semantics(chan[i]).gs_streams & 0xf) !=
+                   (nir_intrinsic_io_semantics(chan[4 + i]).gs_streams & 0xf))
                   continue;
 
                scan_mask |= BITFIELD_BIT(i);

@@ -33,7 +33,8 @@ extern "C" {
 #endif
 
 #define NIR_MAX_XFB_BUFFERS 4
-#define NIR_MAX_XFB_STREAMS 4
+/* Vertex streams of a geometry shader (VK_EXT_transform_feedback maxTransformFeedbackStreams). */
+#define NIR_MAX_XFB_STREAMS 16
 
 typedef struct {
    uint16_t stride;
@@ -60,7 +61,7 @@ typedef struct {
 
 typedef struct nir_xfb_info {
    uint8_t buffers_written;
-   uint8_t streams_written;
+   uint16_t streams_written;
 
    nir_xfb_buffer_info buffers[NIR_MAX_XFB_BUFFERS];
    uint8_t buffer_to_stream[NIR_MAX_XFB_BUFFERS];

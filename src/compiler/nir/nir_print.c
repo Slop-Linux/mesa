@@ -1640,7 +1640,7 @@ print_intrinsic_instr(nir_intrinsic_instr *instr, print_state *state)
             fprintf(fp, " gs_streams(");
             for (unsigned i = 0; i < 4; i++) {
                fprintf(fp, "%s%c=%u", i ? " " : "", "xyzw"[i],
-                       (gs_streams >> (i * 2)) & 0x3);
+                       (gs_streams >> (i * 4)) & 0xf);
             }
             fprintf(fp, ")");
          }
