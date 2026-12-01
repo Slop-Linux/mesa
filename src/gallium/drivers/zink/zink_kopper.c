@@ -622,6 +622,8 @@ kopper_acquire(struct zink_screen *screen, struct zink_resource *res, uint64_t t
          VKSCR(DestroySemaphore)(screen->dev, acquire, NULL);
          return ret;
       }
+      if (ret == VK_SUBOPTIMAL_KHR)
+         cdt->swapchain->suboptimal = true;
       break;
    }
 
@@ -791,7 +793,10 @@ kopper_present(void *data, void *gdata, int thread_idx)
    swapchain->last_present = cpi->image;
    if (cpi->indefinite_acquire)
       p_atomic_dec(&swapchain->num_acquires);
-   if (error2 == VK_SUBOPTIMAL_KHR && cdt->swapchain == swapchain)
+   /* Wayland WSI reports new dma-buf feedback (e.g. scanout modifiers) only when acquiring:
+    * the acquired image was still presented, so now it's safe to recreate the swapchain
+    */
+   if ((error2 == VK_SUBOPTIMAL_KHR || swapchain->suboptimal) && cdt->swapchain == swapchain)
       cpi->res->obj->new_dt = true;
 
    /* it's illegal to destroy semaphores if they're in use by a cmdbuf.

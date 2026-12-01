@@ -65,6 +65,7 @@ struct kopper_swapchain {
    VkSwapchainCreateInfoKHR scci;
    unsigned num_acquires;
    unsigned max_acquires;
+   bool suboptimal; //an acquire returned VK_SUBOPTIMAL_KHR
    unsigned async_presents;
    struct util_queue_fence present_fence;
    struct zink_batch_usage *batch_uses;
