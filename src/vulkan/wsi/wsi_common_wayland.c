@@ -2341,6 +2341,13 @@ wsi_wl_surface_destroy(VkIcdSurfaceBase *icd_surface, VkInstance _instance,
       wl_container_of((VkIcdSurfaceWayland *)icd_surface, wsi_wl_surface, base);
 
    if (wsi_wl_surface->wl_dmabuf_feedback) {
+      /* The compositor re-sends surface feedback (format_table carries an fd)
+       * whenever the surface's scanout state changes. Events already read
+       * into display->queue are freed without closing their fds once the
+       * proxy and queue are destroyed, so dispatch them first; events that
+       * arrive after the destroy hit the zombie path, which closes the fds. */
+      wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,
+                                        wsi_wl_surface->display->queue);
       zwp_linux_dmabuf_feedback_v1_destroy(wsi_wl_surface->wl_dmabuf_feedback);
       dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
       dmabuf_feedback_fini(&wsi_wl_surface->pending_dmabuf_feedback);
@@ -2503,6 +2510,11 @@ surface_dmabuf_feedback_done(void *data,
    dmabuf_feedback_fini(&wsi_wl_surface->dmabuf_feedback);
    wsi_wl_surface->dmabuf_feedback = wsi_wl_surface->pending_dmabuf_feedback;
    dmabuf_feedback_init(&wsi_wl_surface->pending_dmabuf_feedback);
+
+   /* Feedback dispatched from wsi_wl_surface_destroy arrives after the
+    * swapchain is gone; there is nothing to re-allocate. */
+   if (!chain)
+      return;
 
    /* It's not just because we received dma-buf feedback that re-allocation is a
     * good idea. In order to know if we should re-allocate or not, we must
